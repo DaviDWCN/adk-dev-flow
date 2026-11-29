@@ -498,6 +498,104 @@ class TestQualifiedSymbolGraph(unittest.TestCase):
             solo_rep = cg.analyze_impact(["src/solo.py"])
             self.assertIn("src/use_solo.py", solo_rep.impacted_production_files)
 
+    def test_lightweight_type_inference_resolves_cross_file_method_calls(self) -> None:
+        (self.repo / "src" / "pkg" / "alpha.py").write_text(
+            "class Alpha:\n    def execute(self) -> int:\n        return 1\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "beta.py").write_text(
+            "class Beta:\n    def execute(self) -> int:\n        return 2\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "worker_a.py").write_text(
+            "from pkg.alpha import Alpha\n"
+            "from pkg.beta import Beta\n\n"
+            "def via_param(svc: Alpha) -> int:\n"
+            "    return svc.execute()\n\n"
+            "def via_ctor() -> int:\n"
+            "    obj = Beta()\n"
+            "    return obj.execute()\n\n"
+            "def via_with() -> int:\n"
+            "    with Alpha() as a:\n"
+            "        return a.execute()\n",
+            encoding="utf-8",
+        )
+        with CodeGraph(self.repo) as cg:
+            cg.index_repo()
+            alpha_callers = cg.reverse_symbol_calls.get("pkg.alpha:Alpha.execute", set())
+            beta_callers = cg.reverse_symbol_calls.get("pkg.beta:Beta.execute", set())
+            self.assertIn("pkg.worker_a:via_param", alpha_callers)
+            self.assertIn("pkg.worker_a:via_with", alpha_callers)
+            self.assertNotIn("pkg.worker_a:via_ctor", alpha_callers)
+            self.assertIn("pkg.worker_a:via_ctor", beta_callers)
+            self.assertNotIn("pkg.worker_a:via_param", beta_callers)
+
+    def test_focused_allowed_paths_excludes_unrelated_two_hop_fanout(self) -> None:
+        (self.repo / "src" / "pkg" / "target.py").write_text(
+            "def core_fn(x: int) -> int:\n    return x + 1\n\n"
+            "def other_fn(x: int) -> int:\n    return x - 1\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "mid.py").write_text(
+            "from pkg.target import core_fn\n\ndef run_mid(v: int) -> int:\n    return core_fn(v)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "other_caller.py").write_text(
+            "from pkg.target import other_fn\n\ndef run_other(v: int) -> int:\n    return other_fn(v)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "leaf_two_hop.py").write_text(
+            "from pkg.mid import run_mid\n\ndef run_leaf(v: int) -> int:\n    return run_mid(v)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "test_target.py").write_text(
+            "from pkg.target import core_fn\n\ndef test_core_fn() -> None:\n    assert core_fn(1) == 2\n",
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "test_leaf.py").write_text(
+            "from pkg.leaf_two_hop import run_leaf\n\ndef test_leaf_fn() -> None:\n    assert run_leaf(1) == 2\n",
+            encoding="utf-8",
+        )
+        with CodeGraph(self.repo) as cg:
+            rep = cg.analyze_impact(["src/pkg/target.py"])
+            self.assertIn("src/pkg/leaf_two_hop.py", rep.suggested_allowed_paths)
+            self.assertIn("src/pkg/mid.py", rep.focused_allowed_paths)
+            self.assertIn("tests/test_target.py", rep.focused_allowed_paths)
+            self.assertNotIn("src/pkg/leaf_two_hop.py", rep.focused_allowed_paths)
+            self.assertNotIn("tests/test_leaf.py", rep.focused_allowed_paths)
+
+            sym_rep = cg.analyze_impact(["pkg.target:core_fn"])
+            self.assertIn("src/pkg/target.py", sym_rep.focused_allowed_paths)
+            self.assertIn("src/pkg/mid.py", sym_rep.focused_allowed_paths)
+            self.assertIn("tests/test_target.py", sym_rep.focused_allowed_paths)
+            self.assertNotIn("src/pkg/other_caller.py", sym_rep.focused_allowed_paths)
+            self.assertNotIn("src/pkg/leaf_two_hop.py", sym_rep.focused_allowed_paths)
+
+    def test_upstream_dependencies_and_upstream_skeletons(self) -> None:
+        from adk_dev_flow.workflow import _build_ast_context
+
+        (self.repo / "src" / "pkg" / "upstream.py").write_text(
+            "class UpstreamSchema:\n    def validate(self, v: int) -> bool:\n        return v > 0\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "core.py").write_text(
+            "from pkg.upstream import UpstreamSchema\n\n"
+            "def check(s: UpstreamSchema, v: int) -> bool:\n    return s.validate(v)\n",
+            encoding="utf-8",
+        )
+        with CodeGraph(self.repo) as cg:
+            rep = cg.analyze_impact(["src/pkg/core.py"])
+            self.assertIn("src/pkg/upstream.py", rep.upstream_dependencies)
+            self.assertNotIn("src/pkg/upstream.py", rep.suggested_allowed_paths)
+            self.assertNotIn("src/pkg/upstream.py", rep.focused_allowed_paths)
+
+            up_skels = cg.get_upstream_skeletons(["src/pkg/core.py"])
+            self.assertIn("src/pkg/upstream.py", up_skels)
+            self.assertIn("class UpstreamSchema:", up_skels["src/pkg/upstream.py"])
+
+        ast_ctx = _build_ast_context(self.repo, ["src/pkg/core.py"])
+        self.assertIn("UpstreamSchema", ast_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

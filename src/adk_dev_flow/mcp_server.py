@@ -785,6 +785,8 @@ class FlowService:
                 "impacted_production_files": report.impacted_production_files,
                 "impacted_test_files": report.impacted_test_files,
                 "impacted_docs": report.impacted_docs,
+                "upstream_dependencies": report.upstream_dependencies,
+                "focused_allowed_paths": report.focused_allowed_paths,
                 "suggested_allowed_paths": report.suggested_allowed_paths,
                 "summary": report.summary,
             }

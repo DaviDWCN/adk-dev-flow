@@ -126,6 +126,8 @@ class ImpactReport:
     impacted_production_files: list[str] = field(default_factory=list)
     impacted_test_files: list[str] = field(default_factory=list)
     suggested_allowed_paths: list[str] = field(default_factory=list)
+    focused_allowed_paths: list[str] = field(default_factory=list)
+    upstream_dependencies: list[str] = field(default_factory=list)
     impacted_callers: list[str] = field(default_factory=list)
     impacted_docs: list[str] = field(default_factory=list)
     summary: str = ""
@@ -137,6 +139,8 @@ class ImpactReport:
             "impacted_production_files": self.impacted_production_files,
             "impacted_test_files": self.impacted_test_files,
             "suggested_allowed_paths": self.suggested_allowed_paths,
+            "focused_allowed_paths": self.focused_allowed_paths,
+            "upstream_dependencies": self.upstream_dependencies,
             "impacted_callers": self.impacted_callers,
             "impacted_docs": list(self.impacted_docs),
             "summary": self.summary,
@@ -181,6 +185,43 @@ def _get_call_name(node: ast.AST) -> str | None:
     return None
 
 
+def _extract_annotation_type_name(ann: ast.AST | None) -> str | None:
+    """Extract a simple class name from common type annotations (Name, Optional[X], X | None)."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Name):
+        return ann.id if ann.id not in ("None", "Any") else None
+    if isinstance(ann, ast.Attribute):
+        return ann.attr
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        raw = ann.value.strip().split("[", 1)[0].split(".")[-1].strip()
+        return raw if raw and raw not in ("None", "Any") else None
+    if isinstance(ann, ast.Subscript):
+        base = _get_call_name(ann.value)
+        if base in ("Optional", "typing.Optional"):
+            return _extract_annotation_type_name(ann.slice)
+        if base in ("Union", "typing.Union") and isinstance(ann.slice, ast.Tuple):
+            for elt in ann.slice.elts:
+                resolved = _extract_annotation_type_name(elt)
+                if resolved:
+                    return resolved
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _extract_annotation_type_name(ann.left) or _extract_annotation_type_name(ann.right)
+    return None
+
+
+def _infer_expr_type_name(expr: ast.AST | None) -> str | None:
+    """Infer class name from simple constructor calls like ClassName(...) or mod.ClassName(...)."""
+    if expr is None or not isinstance(expr, ast.Call):
+        return None
+    callee = expr.func
+    if isinstance(callee, ast.Name) and callee.id and callee.id[0].isupper():
+        return callee.id
+    if isinstance(callee, ast.Attribute) and callee.attr and callee.attr[0].isupper():
+        return callee.attr
+    return None
+
+
 class SymbolVisitor(ast.NodeVisitor):
     """Walk an AST to collect definitions and references."""
 
@@ -190,6 +231,17 @@ class SymbolVisitor(ast.NodeVisitor):
         self.current_class: str | None = None
         self.current_symbol: SymbolDef | None = None
         self.scope_stack: list[SymbolDef] = []
+        self._var_types_stack: list[dict[str, str]] = [{}]
+
+    def _lookup_var_type(self, name: str) -> str | None:
+        for scope in reversed(self._var_types_stack):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def _bind_target_type(self, target: ast.AST, type_name: str | None) -> None:
+        if type_name and isinstance(target, ast.Name):
+            self._var_types_stack[-1][target.id] = type_name
 
     def _extract_signature(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> str:
         start = max(0, node.lineno - 1)
@@ -336,9 +388,20 @@ class SymbolVisitor(ast.NodeVisitor):
         prev_sym = self.current_symbol
         self.current_symbol = sym
         self.scope_stack.append(sym)
+        local_vars: dict[str, str] = {}
+        if self.current_class:
+            cls_leaf = self.current_class.split(".")[-1]
+            local_vars["self"] = cls_leaf
+            local_vars["cls"] = cls_leaf
+        for arg in [*getattr(node.args, "posonlyargs", []), *node.args.args, *node.args.kwonlyargs]:
+            ann_type = _extract_annotation_type_name(arg.annotation)
+            if ann_type:
+                local_vars[arg.arg] = ann_type
+        self._var_types_stack.append(local_vars)
 
         self.generic_visit(node)
 
+        self._var_types_stack.pop()
         self.scope_stack.pop()
         self.current_symbol = prev_sym
 
@@ -348,13 +411,46 @@ class SymbolVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_func(node, is_async=True)
 
+    def visit_Assign(self, node: ast.Assign) -> None:
+        inferred = _infer_expr_type_name(node.value)
+        if inferred:
+            for target in node.targets:
+                self._bind_target_type(target, inferred)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        inferred = _extract_annotation_type_name(node.annotation) or _infer_expr_type_name(node.value)
+        if inferred:
+            self._bind_target_type(node.target, inferred)
+        self.generic_visit(node)
+
+    def _visit_with(self, items: list[ast.withitem]) -> None:
+        for item in items:
+            if item.optional_vars is not None:
+                inferred = _infer_expr_type_name(item.context_expr)
+                if inferred:
+                    self._bind_target_type(item.optional_vars, inferred)
+
+    def visit_With(self, node: ast.With) -> None:
+        self._visit_with(node.items)
+        self.generic_visit(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        self._visit_with(node.items)
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         call_name = _get_call_name(node.func)
         if call_name:
+            resolved_name = call_name
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                inferred_cls = self._lookup_var_type(node.func.value.id)
+                if inferred_cls:
+                    resolved_name = f"{inferred_cls}.{node.func.attr}"
             if self.current_symbol:
-                self.current_symbol.calls.add(call_name)
+                self.current_symbol.calls.add(resolved_name)
             for sym in self.scope_stack:
-                sym.calls.add(call_name)
+                sym.calls.add(resolved_name)
         self.generic_visit(node)
 
 
@@ -655,6 +751,10 @@ class CodeGraph:
                         global_files = self.symbol_to_files.get(called)
                         if global_files and len(global_files) == 1:
                             target_qual = self._file_def_to_qual[(global_files[0], called)]
+                        elif global_files and len(global_files) > 1 and "." in called:
+                            imported_candidates = [f for f in global_files if f in info.internal_imports]
+                            if len(imported_candidates) == 1:
+                                target_qual = self._file_def_to_qual[(imported_candidates[0], called)]
                         elif not global_files:
                             suffix_matches = [
                                 q_key
@@ -988,6 +1088,7 @@ class CodeGraph:
                 self.index_repo()
 
         matched_files: set[str] = set()
+        explicit_files: set[str] = set()
         matched_symbols: set[str] = set()
         ambiguous_symbols: dict[str, list[str]] = {}
 
@@ -996,13 +1097,16 @@ class CodeGraph:
             # Check if file path
             if clean in self.file_index:
                 matched_files.add(clean)
+                explicit_files.add(clean)
             elif (self.repo_root / clean).resolve() in [self.repo_root / f for f in self.file_index]:
                 matched_files.add(clean)
+                explicit_files.add(clean)
             else:
                 # Try prefix/substring match on file
                 matching_files = [f for f in self.file_index if f == clean or f.endswith(f"/{clean}")]
                 if matching_files:
                     matched_files.update(matching_files)
+                    explicit_files.update(matching_files)
                 elif clean in self._qualified_aliases:
                     qual_sym = self._qualified_aliases[clean]
                     matched_symbols.add(qual_sym)
@@ -1040,8 +1144,9 @@ class CodeGraph:
                 if c_file:
                     impacted_files.add(c_file)
 
-        # Also find all symbols defined in matched_files (module-qualified so collisions stay isolated)
-        for f in matched_files:
+        # Also find all symbols defined in explicitly queried files (avoid expanding sibling
+        # symbols when caller queried only specific symbol names).
+        for f in explicit_files:
             info = self.file_index.get(f)
             if info:
                 for sym_name in info.definitions:
@@ -1055,6 +1160,12 @@ class CodeGraph:
                         if c_file:
                             impacted_files.add(c_file)
 
+        caller_files: set[str] = {
+            c_file
+            for c in impacted_callers
+            if (c_file := self.qualified_symbol_to_file.get(c) or self.symbol_to_file.get(c))
+        }
+
         # Classify into production files and test files
         production_files: list[str] = []
         test_files: list[str] = []
@@ -1066,16 +1177,30 @@ class CodeGraph:
             else:
                 production_files.append(f)
 
-        # Suggested allowed_paths: original targets + all impacted production files + all impacted test files
+        # Suggested allowed_paths (N7 compatibility): targets + all 1-hop & 2-hop impacted files + tests
         suggested_allowed = sorted(list(matched_files | set(production_files) | set(test_files)))
+
+        # Focused allowed_paths: precision-narrowed scope excluding unrelated 2-hop fanout and
+        # unrelated sibling callers on symbol-only queries.
+        focused_candidates = set(matched_files) | caller_files
+        if explicit_files:
+            focused_candidates |= (direct_dependents & set(impacted_files))
+        focused_allowed = sorted(focused_candidates)
+
+        # Upstream dependencies: repo-internal modules imported by matched_files (read-only contract context)
+        upstream_dependencies = sorted(
+            {
+                imp
+                for f in matched_files
+                if f in self.file_index
+                for imp in self.file_index[f].internal_imports
+                if imp not in matched_files
+            }
+        )
 
         # Surface active OKF / repo documentation impacted by matched files or 1-hop dependents
         self.index_docs()
-        doc_scope_files = matched_files | direct_dependents | {
-            c_file
-            for caller in impacted_callers
-            if (c_file := self.qualified_symbol_to_file.get(caller) or self.symbol_to_file.get(caller))
-        }
+        doc_scope_files = matched_files | direct_dependents | caller_files
         impacted_docs = sorted(
             {
                 doc_path
@@ -1095,6 +1220,8 @@ class CodeGraph:
             impacted_production_files=production_files,
             impacted_test_files=test_files,
             suggested_allowed_paths=suggested_allowed,
+            focused_allowed_paths=focused_allowed,
+            upstream_dependencies=upstream_dependencies,
             impacted_callers=sorted(list(impacted_callers)),
             impacted_docs=impacted_docs,
             summary=summary,
@@ -1351,6 +1478,16 @@ class CodeGraph:
             "impacted_caller_skeletons": caller_skeletons,
             "impacted_tests_info": impacted_tests_info,
         }
+
+    def get_upstream_skeletons(self, target_paths_or_symbols: list[str]) -> dict[str, str]:
+        """Extract read-only type skeletons for upstream modules imported by the targets."""
+        report = self.analyze_impact(target_paths_or_symbols)
+        skeletons: dict[str, str] = {}
+        for dep in report.upstream_dependencies:
+            code = self._read_snapshot_source(dep)
+            if code is not None:
+                skeletons[dep] = generate_skeleton(code, file_path=dep)
+        return skeletons
 
 
 def generate_skeleton(code: str, file_path: str = "") -> str:

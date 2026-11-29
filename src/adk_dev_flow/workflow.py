@@ -949,10 +949,11 @@ def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
 
         with CodeGraph(repo_or_worktree) as cg:
             ctx = cg.get_test_generation_context(allowed_paths)
+            upstream_skeletons = cg.get_upstream_skeletons(allowed_paths)
         skeletons = ctx.get("target_skeletons") or {}
         callers = ctx.get("impacted_caller_skeletons") or {}
 
-        if not skeletons and not callers:
+        if not skeletons and not callers and not upstream_skeletons:
             return ""
 
         parts = ["\n\n### 代码结构与现有签名上下文 (AST Skeletons & Callers):"]
@@ -960,6 +961,10 @@ def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
             parts.append("以下是目标修改文件的现有类/函数签名骨架（请严格维持现有公共接口兼容性）：")
             for fpath, skel in skeletons.items():
                 parts.append(f"#### 文件: `{fpath}`\n```python\n{skel.strip()}\n```")
+        if upstream_skeletons:
+            parts.append("以下是目标文件直接依赖的上游只读契约骨架（禁止修改白名单外文件，但请严格遵守其接口约定）：")
+            for fpath, skel in list(upstream_skeletons.items())[:6]:
+                parts.append(f"#### 上游只读依赖: `{fpath}`\n```python\n{skel.strip()}\n```")
         if callers:
             parts.append("以下是调用这些目标符号的关键上游调用方签名（修改时切勿破坏其调用约定）：")
             for sym, sig in list(callers.items())[:12]:
