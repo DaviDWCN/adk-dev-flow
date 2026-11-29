@@ -948,6 +948,7 @@ def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
         from adk_dev_flow.ast_graph import CodeGraph
 
         with CodeGraph(repo_or_worktree) as cg:
+            cg.sync_working_tree()
             ctx = cg.get_test_generation_context(allowed_paths)
             upstream_skeletons = cg.get_upstream_skeletons(allowed_paths)
         skeletons = ctx.get("target_skeletons") or {}
@@ -1883,7 +1884,7 @@ def build_dev_workflow(
                     from adk_dev_flow.okf import validate_repo
 
                     with CodeGraph(worktree) as doc_cg:
-                        doc_cg.sync_git()
+                        doc_cg.sync_working_tree()
                         doc_report = validate_repo(worktree, check_code=True, code_graph=doc_cg)
                     doc_errors = [
                         f"{err['path']}: {err['message']}"
@@ -2222,6 +2223,7 @@ def build_prelock_workflow(
 
         target_paths = list(spec.allowed_paths)
         with CodeGraph(repo_root) as cg:
+            cg.sync_working_tree()
             report = cg.analyze_impact(target_paths)
             impact_dict = report.to_dict()
 

@@ -133,8 +133,9 @@ def _get_call_name(node: ast.AST) -> str | None:
         return f"{parent}.{node.attr}" if parent else node.attr
     if isinstance(node, ast.Subscript):
         parent = _get_call_name(node.value)
-        if isinstance(node.slice, ast.Constant):
-            return f"{parent}[{node.slice.value!r}]" if parent else f"[{node.slice.value!r}]"
+        if parent and isinstance(node.slice, ast.Constant):
+            return f"{parent}[{node.slice.value!r}]"
+        return parent
     return None
 
 
@@ -185,32 +186,79 @@ class CpgBuilder:
 
         return self.cfg_nodes, self.cfg_edges, self.dfg_edges
 
-    def _build_function(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    def _build_function(
+        self,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        outer_defs: dict[str, set[int]] | None = None,
+    ) -> None:
         entry = self._alloc_node(f"entry:{fn.name}", fn.lineno, "entry")
         exit_node = self._alloc_node(f"exit:{fn.name}", getattr(fn, "end_lineno", fn.lineno) or fn.lineno, "exit")
 
-        # Record parameter definitions in DFG
-        var_defs: dict[str, int] = {}
-        for arg_name in iter_arg_names(fn.args):
-            var_defs[arg_name] = fn.lineno
+        inner_params = set(iter_arg_names(fn.args))
+        local_assigned, nonlocals = self._collect_local_bindings(fn.body)
+        shadowed = (inner_params | local_assigned) - nonlocals
 
-        prev = entry
-        for stmt in fn.body:
-            prev = self._visit_stmt(stmt, prev, var_defs, exit_node)
+        # Inherit non-shadowed closure bindings; record own parameters at fn.lineno.
+        var_defs: dict[str, set[int]] = {}
+        if outer_defs:
+            for k, lines in outer_defs.items():
+                if k not in shadowed and lines:
+                    var_defs[k] = set(lines)
+        for arg_name in iter_arg_names(fn.args):
+            var_defs[arg_name] = {fn.lineno}
+
+        prev = self._visit_stmt_seq(fn.body, entry, var_defs, exit_node)
 
         if prev is not None and prev != exit_node:
             self.cfg_edges.append(CfgEdge(source=prev.id, target=exit_node.id, kind="next"))
 
+    @staticmethod
+    def _collect_local_bindings(stmts: list[ast.stmt]) -> tuple[set[str], set[str]]:
+        """Collect variable names locally bound in stmts without entering nested scopes."""
+        assigned: set[str] = set()
+        nonlocals: set[str] = set()
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assigned.add(node.name)
+                continue
+            if isinstance(node, ast.ClassDef):
+                assigned.add(node.name)
+                continue
+            if isinstance(node, (ast.Nonlocal, ast.Global)):
+                nonlocals.update(node.names)
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                assigned.add(node.id)
+                continue
+            if isinstance(node, ast.ExceptHandler) and node.name:
+                assigned.add(node.name)
+            stack.extend(ast.iter_child_nodes(node))
+        return assigned, nonlocals
+
+    @staticmethod
+    def _iter_shallow_nodes(root: ast.AST):
+        """Yield AST nodes under root without crossing into nested def/class bodies."""
+        stack: list[ast.AST] = [root]
+        while stack:
+            curr = stack.pop()
+            yield curr
+            for child in ast.iter_child_nodes(curr):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                stack.append(child)
+
     def _extract_names(self, node: ast.AST) -> set[str]:
         names: set[str] = set()
-        for sub in ast.walk(node):
+        for sub in self._iter_shallow_nodes(node):
             if isinstance(sub, ast.Name):
                 names.add(sub.id)
         return names
 
-    def _trace_call_args(self, node: ast.AST, var_defs: dict[str, int], line: int) -> None:
+    def _trace_call_args(self, node: ast.AST, var_defs: dict[str, set[int]], line: int) -> None:
         """Trace call arguments into DFG as param_pass edges (taint propagation)."""
-        for sub in ast.walk(node):
+        for sub in self._iter_shallow_nodes(node):
             if isinstance(sub, ast.Call):
                 call_line = getattr(sub, "lineno", line)
                 call_name = _get_call_name(sub.func) or ""
@@ -219,21 +267,102 @@ class CpgBuilder:
                 for arg in call_arg_nodes:
                     for u in self._extract_names(arg):
                         if u in var_defs:
-                            self.dfg_edges.append(
-                                DfgEdge(
-                                    source_var=u,
-                                    target_var=call_label,
-                                    source_line=var_defs[u],
-                                    target_line=call_line,
-                                    kind="param_pass",
+                            for src_line in sorted(var_defs[u]):
+                                self.dfg_edges.append(
+                                    DfgEdge(
+                                        source_var=u,
+                                        target_var=call_label,
+                                        source_line=src_line,
+                                        target_line=call_line,
+                                        kind="param_pass",
+                                    )
                                 )
-                            )
+
+    def _record_def_use(
+        self,
+        targets: list[str],
+        used_vars: set[str],
+        var_defs: dict[str, set[int]],
+        line: int,
+    ) -> None:
+        """Emit def_use edges from used_vars to targets and update reaching-def lines."""
+        for t in targets:
+            for u in used_vars:
+                for src_line in sorted(var_defs.get(u, {line})):
+                    self.dfg_edges.append(
+                        DfgEdge(
+                            source_var=u,
+                            target_var=t,
+                            source_line=src_line,
+                            target_line=line,
+                            kind="def_use",
+                        )
+                    )
+        for t in targets:
+            var_defs[t] = {line}
+
+    def _visit_stmt_seq(
+        self,
+        stmts: list[ast.stmt],
+        prev: CfgNode | None,
+        var_defs: dict[str, set[int]],
+        exit_node: CfgNode | None,
+    ) -> CfgNode | None:
+        curr = prev
+        for s in stmts:
+            curr = self._visit_stmt(s, curr, var_defs, exit_node)
+        return curr
+
+    def _visit_branch(
+        self,
+        anchor: CfgNode,
+        edge_kind: str,
+        stmts: list[ast.stmt],
+        branch_defs: dict[str, set[int]],
+        exit_node: CfgNode | None,
+    ) -> CfgNode | None:
+        curr: CfgNode | None = anchor
+        first = True
+        for s in stmts:
+            if first:
+                s_node = self._visit_stmt(s, None, branch_defs, exit_node)
+                if s_node:
+                    self.cfg_edges.append(CfgEdge(source=anchor.id, target=s_node.id, kind=edge_kind))
+                    curr = s_node
+                    first = False
+            else:
+                curr = self._visit_stmt(s, curr, branch_defs, exit_node)
+        return curr
+
+    @staticmethod
+    def _clone_defs(var_defs: dict[str, set[int]]) -> dict[str, set[int]]:
+        return {k: set(v) for k, v in var_defs.items()}
+
+    @staticmethod
+    def _merge_branch_defs(
+        var_defs: dict[str, set[int]],
+        *branches: dict[str, set[int]],
+    ) -> None:
+        if not branches:
+            return
+        all_keys: set[str] = set()
+        for b in branches:
+            all_keys.update(b.keys())
+        merged: dict[str, set[int]] = {}
+        for k in all_keys:
+            lines: set[int] = set()
+            for b in branches:
+                lines.update(b.get(k, ()))
+            if lines:
+                merged[k] = lines
+        var_defs.clear()
+        var_defs.update(merged)
 
     def _visit_stmt(
         self,
         stmt: ast.AST,
         prev: CfgNode | None,
-        var_defs: dict[str, int] | None = None,
+        var_defs: dict[str, set[int]] | None = None,
         exit_node: CfgNode | None = None,
     ) -> CfgNode | None:
         if var_defs is None:
@@ -241,127 +370,183 @@ class CpgBuilder:
 
         line = getattr(stmt, "lineno", 1)
 
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stmt_node = self._alloc_node(f"def:{stmt.name}", line, "statement")
+            if prev:
+                self.cfg_edges.append(CfgEdge(source=prev.id, target=stmt_node.id, kind="next"))
+            for dec in stmt.decorator_list:
+                self._trace_call_args(dec, var_defs, line)
+            for d_expr in (*stmt.args.defaults, *stmt.args.kw_defaults):
+                if d_expr is not None:
+                    self._trace_call_args(d_expr, var_defs, line)
+            self._build_function(stmt, outer_defs=var_defs)
+            var_defs[stmt.name] = {line}
+            return stmt_node
+
+        if isinstance(stmt, ast.ClassDef):
+            stmt_node = self._alloc_node(f"class:{stmt.name}", line, "statement")
+            if prev:
+                self.cfg_edges.append(CfgEdge(source=prev.id, target=stmt_node.id, kind="next"))
+            for expr in (*stmt.decorator_list, *stmt.bases, *(kw.value for kw in stmt.keywords)):
+                self._trace_call_args(expr, var_defs, line)
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._build_function(item, outer_defs=var_defs)
+                else:
+                    self._trace_call_args(item, var_defs, getattr(item, "lineno", line))
+            var_defs[stmt.name] = {line}
+            return stmt_node
+
         if isinstance(stmt, ast.If):
-            cond_node = self._alloc_node(f"if_cond", line, "branch_cond")
+            cond_node = self._alloc_node("if_cond", line, "branch_cond")
             if prev:
                 self.cfg_edges.append(CfgEdge(source=prev.id, target=cond_node.id, kind="next"))
 
-            # Trace DFG on condition variables
-            cond_vars = self._extract_names(stmt.test)
-            for v in cond_vars:
+            for v in self._extract_names(stmt.test):
                 if v in var_defs:
-                    self.dfg_edges.append(
-                        DfgEdge(source_var=v, target_var=f"cond@{line}", source_line=var_defs[v], target_line=line, kind="def_use")
-                    )
+                    for src_line in sorted(var_defs[v]):
+                        self.dfg_edges.append(
+                            DfgEdge(source_var=v, target_var=f"cond@{line}", source_line=src_line, target_line=line, kind="def_use")
+                        )
 
-            # Trace call arguments into DFG (taint reaches flattened condition)
             self._trace_call_args(stmt.test, var_defs, line)
 
-            # True branch
-            body_first = True
-            curr_true = cond_node
-            true_defs = dict(var_defs)
-            for s in stmt.body:
-                if body_first:
-                    s_node = self._visit_stmt(s, None, true_defs, exit_node)
-                    if s_node:
-                        self.cfg_edges.append(CfgEdge(source=cond_node.id, target=s_node.id, kind="branch_true"))
-                        curr_true = s_node
-                        body_first = False
-                else:
-                    curr_true = self._visit_stmt(s, curr_true, true_defs, exit_node)
+            true_defs = self._clone_defs(var_defs)
+            curr_true = self._visit_branch(cond_node, "branch_true", stmt.body, true_defs, exit_node)
 
-            # False branch
-            curr_false = cond_node
-            body_false_first = True
-            false_defs = dict(var_defs)
-            for s in stmt.orelse:
-                if body_false_first:
-                    s_node = self._visit_stmt(s, None, false_defs, exit_node)
-                    if s_node:
-                        self.cfg_edges.append(CfgEdge(source=cond_node.id, target=s_node.id, kind="branch_false"))
-                        curr_false = s_node
-                        body_false_first = False
-                else:
-                    curr_false = self._visit_stmt(s, curr_false, false_defs, exit_node)
+            false_defs = self._clone_defs(var_defs)
+            curr_false = self._visit_branch(cond_node, "branch_false", stmt.orelse, false_defs, exit_node)
 
+            join_node = self._alloc_node("if_join", getattr(stmt, "end_lineno", line) or line, "statement")
             if not stmt.orelse:
-                # Direct branch_false if no else block
-                join_node = self._alloc_node("if_join", getattr(stmt, "end_lineno", line) or line, "statement")
                 self.cfg_edges.append(CfgEdge(source=cond_node.id, target=join_node.id, kind="branch_false"))
-                if curr_true and curr_true.node_type != "return":
-                    self.cfg_edges.append(CfgEdge(source=curr_true.id, target=join_node.id, kind="next"))
-                var_defs.update(true_defs)
-                return join_node
-            else:
-                join_node = self._alloc_node("if_join", getattr(stmt, "end_lineno", line) or line, "statement")
-                if curr_true and curr_true.node_type != "return":
-                    self.cfg_edges.append(CfgEdge(source=curr_true.id, target=join_node.id, kind="next"))
-                if curr_false and curr_false.node_type != "return":
-                    self.cfg_edges.append(CfgEdge(source=curr_false.id, target=join_node.id, kind="next"))
-                var_defs.update(true_defs)
-                var_defs.update(false_defs)
-                return join_node
+            if curr_true and curr_true.node_type != "return":
+                self.cfg_edges.append(CfgEdge(source=curr_true.id, target=join_node.id, kind="next"))
+            if stmt.orelse and curr_false and curr_false.node_type != "return":
+                self.cfg_edges.append(CfgEdge(source=curr_false.id, target=join_node.id, kind="next"))
+            self._merge_branch_defs(var_defs, true_defs, false_defs)
+            return join_node
 
-        elif isinstance(stmt, (ast.For, ast.While)):
-            loop_node = self._alloc_node(f"loop_head", line, "loop_cond")
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            loop_node = self._alloc_node("loop_head", line, "loop_cond")
             if prev:
                 self.cfg_edges.append(CfgEdge(source=prev.id, target=loop_node.id, kind="next"))
 
-            # Trace call arguments into DFG (taint reaches flattened loop iteration/condition)
-            if isinstance(stmt, ast.For):
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 self._trace_call_args(stmt.iter, var_defs, line)
+                iter_vars = self._extract_names(stmt.iter)
+                loop_targets = list(self._extract_names(stmt.target))
+                if loop_targets and iter_vars:
+                    self._record_def_use(loop_targets, iter_vars, var_defs, line)
+                elif loop_targets:
+                    for t in loop_targets:
+                        var_defs[t] = {line}
             else:
                 self._trace_call_args(stmt.test, var_defs, line)
 
-            curr = loop_node
-            loop_first = True
-            for s in stmt.body:
-                if loop_first:
-                    s_node = self._visit_stmt(s, None, var_defs, exit_node)
-                    if s_node:
-                        self.cfg_edges.append(CfgEdge(source=loop_node.id, target=s_node.id, kind="loop_body"))
-                        curr = s_node
-                        loop_first = False
-                else:
-                    curr = self._visit_stmt(s, curr, var_defs, exit_node)
+            curr = self._visit_branch(loop_node, "loop_body", stmt.body, var_defs, exit_node)
+            if stmt.orelse:
+                curr = self._visit_stmt_seq(stmt.orelse, curr, var_defs, exit_node)
 
-            loop_exit = self._alloc_node(f"loop_exit", getattr(stmt, "end_lineno", line) or line, "statement")
+            loop_exit = self._alloc_node("loop_exit", getattr(stmt, "end_lineno", line) or line, "statement")
             self.cfg_edges.append(CfgEdge(source=loop_node.id, target=loop_exit.id, kind="loop_exit"))
             if curr and curr.node_type != "return":
                 self.cfg_edges.append(CfgEdge(source=curr.id, target=loop_node.id, kind="next"))
             return loop_exit
 
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            with_node = self._alloc_node("with", line, "statement")
+            if prev:
+                self.cfg_edges.append(CfgEdge(source=prev.id, target=with_node.id, kind="next"))
+            for item in stmt.items:
+                self._trace_call_args(item.context_expr, var_defs, line)
+                if item.optional_vars is not None:
+                    used_ctx = self._extract_names(item.context_expr)
+                    opt_targets = list(self._extract_names(item.optional_vars))
+                    if opt_targets:
+                        self._record_def_use(opt_targets, used_ctx, var_defs, line)
+            curr = self._visit_stmt_seq(stmt.body, with_node, var_defs, exit_node)
+            return curr
+
+        elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            try_node = self._alloc_node("try", line, "statement")
+            if prev:
+                self.cfg_edges.append(CfgEdge(source=prev.id, target=try_node.id, kind="next"))
+
+            pre_try_defs = self._clone_defs(var_defs)
+            try_defs = self._clone_defs(pre_try_defs)
+            curr = self._visit_stmt_seq(stmt.body, try_node, try_defs, exit_node)
+
+            branch_defs_list: list[dict[str, set[int]]] = [try_defs]
+            join_node = self._alloc_node("try_join", getattr(stmt, "end_lineno", line) or line, "statement")
+            if curr and curr.node_type != "return":
+                self.cfg_edges.append(CfgEdge(source=curr.id, target=join_node.id, kind="next"))
+
+            if stmt.orelse:
+                curr_else = self._visit_stmt_seq(stmt.orelse, curr, try_defs, exit_node)
+                if curr_else and curr_else.node_type != "return":
+                    self.cfg_edges.append(CfgEdge(source=curr_else.id, target=join_node.id, kind="next"))
+
+            for handler in stmt.handlers:
+                # Exception may be raised after partial assignments in try.body.
+                h_defs = self._clone_defs(pre_try_defs)
+                for k, lines in try_defs.items():
+                    h_defs.setdefault(k, set()).update(lines)
+                h_line = getattr(handler, "lineno", line)
+                if handler.name:
+                    h_defs[handler.name] = {h_line}
+                curr_h = self._visit_branch(try_node, "next", handler.body, h_defs, exit_node)
+                if curr_h and curr_h.node_type != "return":
+                    self.cfg_edges.append(CfgEdge(source=curr_h.id, target=join_node.id, kind="next"))
+                branch_defs_list.append(h_defs)
+
+            self._merge_branch_defs(var_defs, *branch_defs_list)
+            if stmt.finalbody:
+                return self._visit_stmt_seq(stmt.finalbody, join_node, var_defs, exit_node)
+            return join_node
+
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            match_node = self._alloc_node("match_cond", line, "branch_cond")
+            if prev:
+                self.cfg_edges.append(CfgEdge(source=prev.id, target=match_node.id, kind="next"))
+            self._trace_call_args(stmt.subject, var_defs, line)
+            join_node = self._alloc_node("match_join", getattr(stmt, "end_lineno", line) or line, "statement")
+            case_defs_list: list[dict[str, set[int]]] = []
+            for case in stmt.cases:
+                c_defs = self._clone_defs(var_defs)
+                if case.guard is not None:
+                    self._trace_call_args(case.guard, c_defs, getattr(case.guard, "lineno", line))
+                curr_c = self._visit_branch(match_node, "branch_true", case.body, c_defs, exit_node)
+                if curr_c and curr_c.node_type != "return":
+                    self.cfg_edges.append(CfgEdge(source=curr_c.id, target=join_node.id, kind="next"))
+                case_defs_list.append(c_defs)
+            self._merge_branch_defs(var_defs, *case_defs_list)
+            return join_node
+
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            stmt_node = self._alloc_node(f"assign", line, "statement")
+            stmt_node = self._alloc_node("assign", line, "statement")
             if prev:
                 self.cfg_edges.append(CfgEdge(source=prev.id, target=stmt_node.id, kind="next"))
 
-            # Determine targets
             targets: list[str] = []
             if isinstance(stmt, ast.Assign):
                 for t in stmt.targets:
                     targets.extend(list(self._extract_names(t)))
                 val_node = stmt.value
+                aug_reads: set[str] = set()
             elif isinstance(stmt, ast.AnnAssign):
                 targets.extend(list(self._extract_names(stmt.target)))
                 val_node = stmt.value
+                aug_reads = set()
             else:  # AugAssign
                 targets.extend(list(self._extract_names(stmt.target)))
                 val_node = stmt.value
+                aug_reads = set(targets)
 
-            # Trace call arguments into DFG (taint reaches flattened statements)
             self._trace_call_args(stmt, var_defs, line)
 
-            # Extract source variables
-            used_vars = self._extract_names(val_node) if val_node else set()
-            for t in targets:
-                for u in used_vars:
-                    src_line = var_defs.get(u, line)
-                    self.dfg_edges.append(
-                        DfgEdge(source_var=u, target_var=t, source_line=src_line, target_line=line, kind="def_use")
-                    )
-                var_defs[t] = line
+            used_vars = (self._extract_names(val_node) if val_node else set()) | aug_reads
+            self._record_def_use(targets, used_vars, var_defs, line)
 
             return stmt_node
 
@@ -372,23 +557,21 @@ class CpgBuilder:
             if exit_node:
                 self.cfg_edges.append(CfgEdge(source=ret_node.id, target=exit_node.id, kind="jump"))
 
-            # Trace call arguments into DFG (taint reaches flattened statements)
             self._trace_call_args(stmt, var_defs, line)
 
             if stmt.value:
                 used_vars = self._extract_names(stmt.value)
                 for u in used_vars:
-                    src_line = var_defs.get(u, line)
-                    self.dfg_edges.append(
-                        DfgEdge(source_var=u, target_var="<return>", source_line=src_line, target_line=line, kind="def_use")
-                    )
+                    for src_line in sorted(var_defs.get(u, {line})):
+                        self.dfg_edges.append(
+                            DfgEdge(source_var=u, target_var="<return>", source_line=src_line, target_line=line, kind="def_use")
+                        )
             return ret_node
 
         else:
             stmt_node = self._alloc_node("stmt", line, "statement")
             if prev:
                 self.cfg_edges.append(CfgEdge(source=prev.id, target=stmt_node.id, kind="next"))
-            # Trace call arguments into DFG
             self._trace_call_args(stmt, var_defs, line)
             return stmt_node
 
@@ -398,7 +581,7 @@ class CpgStore:
 
     # Bump this when the cached serialization format changes. A store opened
     # with a different recorded version is fully rebuilt (no row-level migration).
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).resolve()
@@ -553,6 +736,28 @@ class CpgStore:
         conn = self._get_conn()
         with conn:
             conn.execute("DELETE FROM cpg_edges WHERE source_blob = ?", (source_blob,))
+
+    def replace_repo_edges(self, edges: list[CpgEdge], active_blobs: set[str]) -> None:
+        """Remove edges from obsolete blobs and upsert current graph edges atomically."""
+        conn = self._get_conn()
+        with conn:
+            existing_blobs = {
+                row[0] for row in conn.execute("SELECT DISTINCT source_blob FROM cpg_edges")
+            }
+            stale_blobs = existing_blobs - active_blobs
+            if stale_blobs:
+                conn.executemany(
+                    "DELETE FROM cpg_edges WHERE source_blob = ?",
+                    [(b,) for b in stale_blobs],
+                )
+            if edges:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO cpg_edges (source_symbol, target_symbol, edge_kind, source_blob)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [(e.source_symbol, e.target_symbol, e.edge_kind, e.source_blob) for e in edges],
+                )
 
     def get_commit_snapshot(self, commit_oid: str) -> dict[str, str] | None:
         conn = self._get_conn()

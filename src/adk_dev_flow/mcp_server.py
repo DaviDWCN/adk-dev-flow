@@ -780,6 +780,7 @@ class FlowService:
             from adk_dev_flow.ast_graph import CodeGraph
 
             with CodeGraph(root) as cg:
+                cg.sync_working_tree()
                 report = cg.analyze_impact(spec.allowed_paths)
             ast_impact = {
                 "impacted_production_files": report.impacted_production_files,

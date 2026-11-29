@@ -58,7 +58,7 @@ CPG 将代码的多维属性统一收敛为标准数据模型（见 `src/adk_dev
   - `next`：顺序前驱后继执行；
   - `jump`：Return 语句跳转至函数 Exit 节点。
 
-构建器（`CpgBuilder._visit_stmt`）只展开 `if`、`for`/`while`、赋值和 `return`。其余语句一律压成单个 `statement` 节点并带顺序后继边，包括 `try/except`、`with`、`raise`、`break`/`continue`、`match`、嵌套函数和 lambda。模块级代码和类的方法会处理，嵌套函数体不会。
+构建器（`CpgBuilder._visit_stmt`）支持展开 `if`（保留两分支到达定义行集合）、`for`/`async for`/`while`（含迭代变量 `def_use` 边）、`with`/`async with`、`try`/`except`/`else`/`finally`、`match`、赋值、嵌套函数/类定义（隔离内层局部变量，仅继承未被遮蔽的闭包捕获）及 `return`；其余简单表达式语句记录为 `statement` 节点并追踪调用实参。
 
 ### 2.2 数据流图 (Data Flow Graph, DFG)
 - **边依赖语义 (`DfgEdge.kind`)**：
@@ -112,8 +112,8 @@ flowchart TD
 - **后续增量同步**：只要没有提交新的 Git Blob，100% 命中缓存，`parsed_files` 为 0；
 - **单文件变更**：仅针对该变更文件的单个 Blob 进行重新解析，其余文件直接复用。
 - **耗时**：每次同步包含 `git rev-parse` 和 `git ls-tree` 两次子进程调用；实测数字见文末核实记录。
-- **调用方**：`CodeGraph` 默认启用 `CpgStore(.adk/cache/cpg_cache.db)`（当前 `SCHEMA_VERSION = 3`）。`flow_analyze_impact`、`flow_lock_spec` 与上下文构建均通过 `with CodeGraph(root)` 调用 `analyze_impact`：在 Git 仓库下优先走 `sync_git()`（未命中仅通过 `git cat-file -p <oid>` 读取提交内容，且 `get_test_generation_context` 骨架抽取严格对齐当前快照，不读脏工作区；传入 `include_working_tree=True` 时走 `sync_working_tree()` 在 CAS 底座上叠加未提交改动），非 Git 仓库回退到 `index_repo()`。
-- **相对导入、方法类型绑定与上下游双向视图**：`scan_file_cpg` 保留 `ast.ImportFrom.level` 相对路径点号，并在 `SymbolVisitor` 通过参数类型注解、构造赋值及 `with ... as` 上下文变量把 `obj.method()` 绑定到 `Class.method`，使 `_build_dependencies` 能结合导入拓扑精确收敛跨文件方法调用归属；`ImpactReport` 除保留 N7 兼容的 `suggested_allowed_paths`（1-hop/2-hop）外，新增精准收敛的 `focused_allowed_paths` 与只读上游依赖 `upstream_dependencies`（配合 `CodeGraph.get_upstream_skeletons` 注入工兵上下文）；`CodeGraph.index_docs()` 将活跃 OKF 文档挂载入图谱并与 `okf.validate_code_doc_consistency` / Step 8 联动校验一致性。
+- **调用方**：`CodeGraph` 默认启用 `CpgStore(.adk/cache/cpg_cache.db)`（当前 `SCHEMA_VERSION = 4`）。`CodeGraph.sync_git` 在扫描树前优先读取 `cpg_commit_snapshots`，命中相同 `commit_sha` 时跳过 `git ls-tree`，并通过 `git_tree_paths` 纯树视图判断 `plugin/<bundle>` 忽略规则（不读取工作区磁盘）；`_build_dependencies()` 同步将 `IMPORT` 与 `CALL` 边持久化到 `CpgStore.replace_repo_edges`。`flow_lock_spec`、`prelock_impact_node`、`_build_ast_context` 与 Step 8 `publish_mr_node` 文档一致性检查使用 `sync_working_tree()` 在 CAS 底座上叠加工作区未提交改动；`flow_analyze_impact` 在 `include_working_tree=False` 时走 `sync_git()`（未命中仅通过 `git cat-file -p <oid>` 读取提交内容），非 Git 仓库回退到 `index_repo()`。
+- **相对导入、别名/链式调用绑定与上下游双向视图**：`scan_file_cpg` 保留 `ast.ImportFrom.level` 相对路径点号并跳过 `if TYPE_CHECKING:` 块中的纯类型导入；`SymbolVisitor` 支持导入别名（`as`）、函数返回类型链式调用（`_get_svc().method()`）、`self.<attr>` 成员属性推断、重新赋值覆盖清理，结合 `_build_dependencies` 与类查询成员展开（`Class -> Class.*`）收敛跨文件调用归属；`ImpactReport` 除保留 N7 兼容的 `suggested_allowed_paths`（1-hop/2-hop）外，提供 `focused_allowed_paths` 与只读上游依赖 `upstream_dependencies`（配合 `CodeGraph.get_upstream_skeletons` 注入工兵上下文）；`CodeGraph.index_docs()` 将活跃 OKF 文档挂载入图谱并与 `okf.validate_code_doc_consistency` / Step 8 联动校验一致性。
 
 ---
 
@@ -142,16 +142,16 @@ flowchart TD
 
 | 层 | 构建情况 | 读取方 |
 |---|---|---|
-| AST 符号表（定义、导入、类型/赋值方法绑定） | `sync_git`（默认，跳过 `plugin/<bundle>` 构建副本）/ `index_repo`（非 Git 回退） | 影响面分析（`suggested_allowed_paths`、`focused_allowed_paths`、`upstream_dependencies`）、上下游骨架生成、调用方签名；流水线在用 |
+| AST 符号表（定义、运行时导入、类型/别名/链式/`self.<attr>` 绑定） | `sync_git`（默认，基于 commit 树跳过 `plugin/<bundle>` 与 `TYPE_CHECKING` 导入）/ `sync_working_tree` / `index_repo` | 影响面分析（`suggested_allowed_paths`、`focused_allowed_paths`、`upstream_dependencies`）、上下游骨架生成、调用方签名；流水线在用 |
 | 过程内 CFG | 随 `FileCpg` 构建并入库 | 无 |
-| 过程内 DFG | 同上 | 第 5 节的污点检查（按函数/方法作用域现场重建）；`CodeGraph.trace_data_flow` 没有外部调用方 |
-| CAS 存储与提交快照 | `CpgStore` 默认启用（`.adk/cache/cpg_cache.db`，`SCHEMA_VERSION = 3`） | `CodeGraph.sync_git`（`analyze_impact` 与测试） |
-| 跨文件边表（`CpgStore.put_edges` / `get_edges`） | 有实现 | 无 |
+| 过程内 DFG | 同上（支持 `try`/`with`/`async for`/`match`、`if/else` 汇聚、嵌套闭包隔离） | 第 5 节的污点检查（按 `(var, def_line)` 作用域精准追踪）；`CodeGraph.trace_data_flow` |
+| CAS 存储与提交快照 | `CpgStore` 默认启用（`.adk/cache/cpg_cache.db`，`SCHEMA_VERSION = 4`） | `CodeGraph.sync_git`（命中 `get_commit_snapshot` 跳过 `git ls-tree`） |
+| 跨文件边表（`cpg_edges`） | `_build_dependencies()` 通过 `CpgStore.replace_repo_edges` 持久化 `IMPORT` / `CALL` 并清理过期 blob 边 | `CpgStore.get_edges` 查询与回归测试 |
 
 其他边界：
 
-- **宽视图与聚焦视图并存**：`suggested_allowed_paths` 保持 1-hop/2-hop 文件级导入保守覆盖；`focused_allowed_paths` 结合符号级调用方收敛至直接交互范围（实测 `ast_graph.py` 由 `43` 缩窄为 `15`，配合只读 `upstream_dependencies` 覆盖 `deep_ast_audit.py` 动态轨迹 `5/5` 零漏报）。
-- **符号表采用模块限定主键 + 裸名多值索引**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射。`SymbolVisitor` 支持单层 `var.method()` 的注解/构造/`with` 类型推断（归属为 `Class.method` 并按 `internal_imports` 跨文件消歧），多层链式属性调用（如 `self.store.get_run()`）仍记入 `unresolved_calls`。
+- **宽视图与聚焦视图并存**：`suggested_allowed_paths` 保持 1-hop/2-hop 文件级导入保守覆盖；`focused_allowed_paths` 结合符号级调用方与类方法展开收敛至直接交互范围（排除纯 `TYPE_CHECKING` 导入方）。
+- **符号表采用模块限定主键 + 裸名多值索引**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射。`SymbolVisitor` 支持单层 `var.method()`、导入别名 `as`、函数返回注解链式调用（`fn().method()`）与 `self.<attr>.method()` 的类型推断，并在变量重新赋值为未知表达式时清除旧类型绑定。
 - **只收 `.py`**：`mod/` 下的 TypeScript、JavaScript 和看板 HTML 既不在图里，也不在门禁里。
 - **没有跨函数的边**：CFG 和 DFG 都止于函数边界，调用关系只有符号名级的 `reverse_symbol_calls`。
 

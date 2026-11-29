@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import os
-from pathlib import Path
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -17,6 +16,7 @@ from adk_dev_flow.cpg import (
     CpgStore,
     DfgEdge,
     FileCpg,
+    _get_call_name,
     compute_content_hash,
     compute_git_blob_oid,
     iter_arg_names,
@@ -171,20 +171,6 @@ class AstDiffReport:
         }
 
 
-def _get_call_name(node: ast.AST) -> str | None:
-    """Extract symbol name from an ast.Call node."""
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _get_call_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
-    if isinstance(node, ast.Subscript):
-        parent = _get_call_name(node.value)
-        if isinstance(node.slice, ast.Constant):
-            return f"{parent}[{node.slice.value!r}]" if parent else f"[{node.slice.value!r}]"
-    return None
-
-
 def _extract_annotation_type_name(ann: ast.AST | None) -> str | None:
     """Extract a simple class name from common type annotations (Name, Optional[X], X | None)."""
     if ann is None:
@@ -232,6 +218,25 @@ class SymbolVisitor(ast.NodeVisitor):
         self.current_symbol: SymbolDef | None = None
         self.scope_stack: list[SymbolDef] = []
         self._var_types_stack: list[dict[str, str]] = [{}]
+        self._import_aliases: dict[str, str] = {}
+        self._func_return_types: dict[str, str] = {}
+        self._class_attr_types: dict[str, dict[str, str]] = {}
+
+    def _resolve_alias_type(self, type_name: str | None) -> str | None:
+        if not type_name:
+            return None
+        resolved = self._import_aliases.get(type_name, type_name)
+        return resolved.split(".")[-1] if "." in resolved else resolved
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.asname:
+                self._import_aliases[alias.asname] = alias.name
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.asname and alias.name != "*":
+                self._import_aliases[alias.asname] = alias.name
 
     def _lookup_var_type(self, name: str) -> str | None:
         for scope in reversed(self._var_types_stack):
@@ -239,9 +244,70 @@ class SymbolVisitor(ast.NodeVisitor):
                 return scope[name]
         return None
 
+    def _resolve_expr_type(self, expr: ast.AST | None) -> str | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Name):
+            local_t = self._lookup_var_type(expr.id)
+            if local_t:
+                return local_t
+            aliased = self._import_aliases.get(expr.id)
+            if aliased:
+                leaf = aliased.split(".")[-1]
+                if leaf and leaf[0].isupper():
+                    return leaf
+            if expr.id and expr.id[0].isupper():
+                return expr.id
+            return None
+        if isinstance(expr, ast.Attribute):
+            if isinstance(expr.value, ast.Name) and expr.value.id in ("self", "cls") and self.current_class:
+                cls_leaf = self.current_class.split(".")[-1]
+                return self._class_attr_types.get(cls_leaf, {}).get(expr.attr)
+            owner_cls = self._resolve_expr_type(expr.value)
+            if owner_cls:
+                return self._class_attr_types.get(owner_cls, {}).get(expr.attr)
+            return None
+        if isinstance(expr, ast.Call):
+            ctor_type = _infer_expr_type_name(expr)
+            if ctor_type:
+                return self._resolve_alias_type(ctor_type)
+            if isinstance(expr.func, ast.Name):
+                return self._func_return_types.get(expr.func.id)
+            if isinstance(expr.func, ast.Attribute):
+                recv_cls = self._resolve_expr_type(expr.func.value)
+                if recv_cls:
+                    return (
+                        self._func_return_types.get(f"{recv_cls}.{expr.func.attr}")
+                        or self._func_return_types.get(expr.func.attr)
+                    )
+                return self._func_return_types.get(expr.func.attr)
+        return None
+
     def _bind_target_type(self, target: ast.AST, type_name: str | None) -> None:
-        if type_name and isinstance(target, ast.Name):
-            self._var_types_stack[-1][target.id] = type_name
+        if isinstance(target, ast.Name):
+            if type_name:
+                self._var_types_stack[-1][target.id] = type_name
+            else:
+                self._var_types_stack[-1].pop(target.id, None)
+            if (
+                type_name
+                and self.current_class
+                and len(self._var_types_stack) == 1
+            ):
+                cls_leaf = self.current_class.split(".")[-1]
+                self._class_attr_types.setdefault(cls_leaf, {})[target.id] = type_name
+        elif (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id in ("self", "cls")
+            and self.current_class
+        ):
+            cls_leaf = self.current_class.split(".")[-1]
+            attr_map = self._class_attr_types.setdefault(cls_leaf, {})
+            if type_name:
+                attr_map[target.attr] = type_name
+            else:
+                attr_map.pop(target.attr, None)
 
     def _extract_signature(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> str:
         start = max(0, node.lineno - 1)
@@ -369,6 +435,10 @@ class SymbolVisitor(ast.NodeVisitor):
                 ret_annot = ast.unparse(node.returns)
             except Exception:
                 ret_annot = None
+            ret_cls = self._resolve_alias_type(_extract_annotation_type_name(node.returns))
+            if ret_cls:
+                self._func_return_types[full_name] = ret_cls
+                self._func_return_types.setdefault(node.name, ret_cls)
 
         sym = SymbolDef(
             name=full_name,
@@ -394,7 +464,7 @@ class SymbolVisitor(ast.NodeVisitor):
             local_vars["self"] = cls_leaf
             local_vars["cls"] = cls_leaf
         for arg in [*getattr(node.args, "posonlyargs", []), *node.args.args, *node.args.kwonlyargs]:
-            ann_type = _extract_annotation_type_name(arg.annotation)
+            ann_type = self._resolve_alias_type(_extract_annotation_type_name(arg.annotation))
             if ann_type:
                 local_vars[arg.arg] = ann_type
         self._var_types_stack.append(local_vars)
@@ -412,24 +482,23 @@ class SymbolVisitor(ast.NodeVisitor):
         self._visit_func(node, is_async=True)
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        inferred = _infer_expr_type_name(node.value)
-        if inferred:
-            for target in node.targets:
-                self._bind_target_type(target, inferred)
+        inferred = self._resolve_expr_type(node.value)
+        for target in node.targets:
+            self._bind_target_type(target, inferred)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        inferred = _extract_annotation_type_name(node.annotation) or _infer_expr_type_name(node.value)
-        if inferred:
-            self._bind_target_type(node.target, inferred)
+        inferred = self._resolve_alias_type(
+            _extract_annotation_type_name(node.annotation)
+        ) or self._resolve_expr_type(node.value)
+        self._bind_target_type(node.target, inferred)
         self.generic_visit(node)
 
     def _visit_with(self, items: list[ast.withitem]) -> None:
         for item in items:
             if item.optional_vars is not None:
-                inferred = _infer_expr_type_name(item.context_expr)
-                if inferred:
-                    self._bind_target_type(item.optional_vars, inferred)
+                inferred = self._resolve_expr_type(item.context_expr)
+                self._bind_target_type(item.optional_vars, inferred)
 
     def visit_With(self, node: ast.With) -> None:
         self._visit_with(node.items)
@@ -441,12 +510,18 @@ class SymbolVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         call_name = _get_call_name(node.func)
-        if call_name:
-            resolved_name = call_name
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                inferred_cls = self._lookup_var_type(node.func.value.id)
-                if inferred_cls:
-                    resolved_name = f"{inferred_cls}.{node.func.attr}"
+        resolved_name = call_name
+        if isinstance(node.func, ast.Attribute):
+            inferred_cls = self._resolve_expr_type(node.func.value)
+            if inferred_cls:
+                resolved_name = f"{inferred_cls}.{node.func.attr}"
+            elif isinstance(node.func.value, ast.Name) and node.func.value.id in self._import_aliases:
+                alias_target = self._import_aliases[node.func.value.id]
+                resolved_name = f"{alias_target}.{node.func.attr}"
+        elif isinstance(node.func, ast.Name) and node.func.id in self._import_aliases:
+            resolved_name = self._import_aliases[node.func.id]
+
+        if resolved_name:
             if self.current_symbol:
                 self.current_symbol.calls.add(resolved_name)
             for sym in self.scope_stack:
@@ -577,8 +652,20 @@ class CodeGraph:
         imports: list[str] = []
         internal_imports: list[str] = []
 
-        # Find all import statements (preserve relative level dots for package resolution)
-        for node in ast.walk(tree):
+        def _is_type_checking_guard(test: ast.expr) -> bool:
+            if isinstance(test, ast.Name):
+                return test.id == "TYPE_CHECKING"
+            if isinstance(test, ast.Attribute):
+                return test.attr == "TYPE_CHECKING"
+            return False
+
+        # Find runtime import statements (skip `if TYPE_CHECKING:` blocks; preserve relative dots)
+        walk_stack: list[ast.AST] = [tree]
+        while walk_stack:
+            node = walk_stack.pop()
+            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+                walk_stack.extend(node.orelse)
+                continue
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
@@ -591,6 +678,8 @@ class CodeGraph:
                         imports.append(f"{dots}{mod}")
                     else:
                         imports.append(f"{prefix}{alias.name}" if prefix else alias.name)
+            else:
+                walk_stack.extend(ast.iter_child_nodes(node))
 
         info = FileAstInfo(
             file_path=rel_path,
@@ -769,15 +858,66 @@ class CodeGraph:
                     else:
                         self.unresolved_calls.setdefault(caller_qual, set()).add(called)
 
-    def _should_ignore_rel_path(self, rel_path: str) -> bool:
+        # Persist resolved IMPORT / CALL edges to CAS CpgStore when active
+        if self.store is not None and self.file_cpgs:
+            persisted_edges: list[CpgEdge] = []
+            active_blobs: set[str] = set()
+            file_blobs: dict[str, str] = {}
+            for rel, cpg in self.file_cpgs.items():
+                blob = getattr(cpg, "blob_oid", "") or ""
+                if not blob and rel in self._file_sources:
+                    blob = compute_git_blob_oid(self._file_sources[rel])
+                file_blobs[rel] = blob
+                if blob:
+                    active_blobs.add(blob)
+
+            for rel, info in sorted(self.file_index.items()):
+                src_blob = file_blobs.get(rel, "")
+                for imp_file in info.internal_imports:
+                    persisted_edges.append(
+                        CpgEdge(
+                            source_symbol=rel,
+                            target_symbol=imp_file,
+                            edge_kind="IMPORT",
+                            source_blob=src_blob,
+                        )
+                    )
+            for target_qual, callers in sorted(self.reverse_symbol_calls.items()):
+                for caller_qual in sorted(callers):
+                    caller_file = self.qualified_symbol_to_file.get(caller_qual) or ""
+                    src_blob = file_blobs.get(caller_file, "")
+                    persisted_edges.append(
+                        CpgEdge(
+                            source_symbol=caller_qual,
+                            target_symbol=target_qual,
+                            edge_kind="CALL",
+                            source_blob=src_blob,
+                        )
+                    )
+            self.store.replace_repo_edges(persisted_edges, active_blobs)
+
+    def _should_ignore_rel_path(
+        self,
+        rel_path: str,
+        *,
+        git_tree_paths: set[str] | None = None,
+    ) -> bool:
         """Return True for ignored runtime dirs and generated IDE plugin bundle copies."""
         parts = rel_path.replace("\\", "/").split("/")
         if set(parts).intersection(self.DEFAULT_IGNORE_DIRS):
             return True
         if len(parts) >= 3 and parts[0] == "plugin":
-            bundle_root = self.repo_root / "plugin" / parts[1]
-            if (bundle_root / "plugin.json").is_file() or (bundle_root / ".codebuddy-plugin").is_dir():
-                return True
+            if git_tree_paths is not None:
+                bundle_prefix = f"plugin/{parts[1]}"
+                if (
+                    f"{bundle_prefix}/plugin.json" in git_tree_paths
+                    or any(p.startswith(f"{bundle_prefix}/.codebuddy-plugin/") for p in git_tree_paths)
+                ):
+                    return True
+            else:
+                bundle_root = self.repo_root / "plugin" / parts[1]
+                if (bundle_root / "plugin.json").is_file() or (bundle_root / ".codebuddy-plugin").is_dir():
+                    return True
         return False
 
     def index_repo(self, subdirs: list[str] | None = None) -> None:
@@ -857,51 +997,57 @@ class CodeGraph:
                 self.index_repo()
                 return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
 
-        # 2. Run git ls-tree -r -z <commit_sha>
-        try:
-            res = subprocess.run(
-                ["git", "ls-tree", "-r", "-z", commit_sha],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                check=True,
-                **run_kwargs,
-            )
-            raw_output = res.stdout
-        except Exception:
-            self.index_repo()
-            return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
-
-        # 3. Parse tree entries
+        # 2. Load commit snapshot from CAS if present, otherwise run git ls-tree -r -z <commit_sha>
         self._snapshot_mode = "git"
         parsed_files = 0
         cached_hits = 0
-        current_tree_blobs: dict[str, str] = {}
-
-        entries = raw_output.split(b"\0")
-        current_repo_files: set[str] = set()
-
-        for entry in entries:
-            if not entry:
-                continue
+        cached_snapshot = self.store.get_commit_snapshot(commit_sha)
+        if cached_snapshot is not None:
+            current_tree_blobs = dict(cached_snapshot)
+            current_repo_files = set(cached_snapshot.keys())
+        else:
             try:
-                meta, path_bytes = entry.split(b"\t", 1)
-                rel_path = path_bytes.decode("utf-8", errors="replace").replace("\\", "/")
-                parts = meta.split(b" ")
-                if len(parts) >= 3 and parts[1] == b"blob":
-                    blob_oid = parts[2].decode("ascii")
-                else:
-                    continue
+                res = subprocess.run(
+                    ["git", "ls-tree", "-r", "-z", commit_sha],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    check=True,
+                    **run_kwargs,
+                )
+                raw_output = res.stdout
             except Exception:
-                continue
+                self.index_repo()
+                return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
 
-            # Only process python files and ignore ignored directories
-            if not rel_path.endswith(".py"):
-                continue
-            if self._should_ignore_rel_path(rel_path):
-                continue
+            all_tree_paths: set[str] = set()
+            parsed_entries: list[tuple[str, str]] = []
+            for entry in raw_output.split(b"\0"):
+                if not entry:
+                    continue
+                try:
+                    meta, path_bytes = entry.split(b"\t", 1)
+                    rel_path = path_bytes.decode("utf-8", errors="replace").replace("\\", "/")
+                    parts = meta.split(b" ")
+                    if len(parts) >= 3 and parts[1] == b"blob":
+                        blob_oid = parts[2].decode("ascii")
+                    else:
+                        continue
+                except Exception:
+                    continue
+                all_tree_paths.add(rel_path)
+                if rel_path.endswith(".py"):
+                    parsed_entries.append((rel_path, blob_oid))
 
-            current_repo_files.add(rel_path)
-            current_tree_blobs[rel_path] = blob_oid
+            current_tree_blobs = {}
+            current_repo_files = set()
+            for rel_path, blob_oid in parsed_entries:
+                if self._should_ignore_rel_path(rel_path, git_tree_paths=all_tree_paths):
+                    continue
+                current_repo_files.add(rel_path)
+                current_tree_blobs[rel_path] = blob_oid
+
+        # 3. Hydrate AST/CPG for each tracked Python blob
+        for rel_path, blob_oid in current_tree_blobs.items():
 
             # Check CAS cache
             cached_cpg = self.store.get_blob_cpg(blob_oid, ast_info_cls=FileAstInfo)
@@ -944,8 +1090,9 @@ class CodeGraph:
             self.file_cpgs.pop(f, None)
             self._file_sources.pop(f, None)
 
-        # Save snapshot
-        self.store.put_commit_snapshot(commit_sha, current_tree_blobs)
+        # Save snapshot when newly scanned
+        if cached_snapshot is None:
+            self.store.put_commit_snapshot(commit_sha, current_tree_blobs)
 
         # Rebuild dependency relations
         self._build_dependencies()
@@ -1083,7 +1230,13 @@ class CodeGraph:
             visited = {source_var}
             while queue:
                 curr, path = queue.pop(0)
-                if curr == target_var or target_var in curr:
+                matched_call = (
+                    curr.startswith("call:")
+                    and curr[5:].split("@", 1)[0] == target_var
+                )
+                if path and (curr == target_var or matched_call):
+                    return path
+                if source_var == target_var and curr == target_var:
                     return path
                 for edge in adj.get(curr, []):
                     nxt = edge.target_var
@@ -1091,6 +1244,27 @@ class CodeGraph:
                         visited.add(nxt)
                         queue.append((nxt, path + [edge]))
         return []
+
+    def _expand_class_methods(
+        self,
+        file_rel: str,
+        qual_sym: str,
+        matched_symbols: set[str],
+    ) -> None:
+        """When qual_sym identifies a class, include its member methods in matched_symbols."""
+        info = self.file_index.get(file_rel)
+        if not info:
+            return
+        bare_sym = qual_sym.split(":", 1)[1] if ":" in qual_sym else qual_sym
+        sym_def = info.definitions.get(bare_sym)
+        if sym_def is None or sym_def.kind != SymbolKind.CLASS:
+            return
+        prefix = f"{bare_sym}."
+        for member_name in info.definitions:
+            if member_name.startswith(prefix):
+                member_qual = self._file_def_to_qual.get((file_rel, member_name))
+                if member_qual:
+                    matched_symbols.add(member_qual)
 
     def analyze_impact(self, target_paths_or_symbols: list[str]) -> ImpactReport:
         """Compute the blast radius / impacted files and tests for modified paths/symbols."""
@@ -1126,7 +1300,9 @@ class CodeGraph:
                 elif clean in self._qualified_aliases:
                     qual_sym = self._qualified_aliases[clean]
                     matched_symbols.add(qual_sym)
-                    matched_files.add(self.qualified_symbol_to_file[qual_sym])
+                    f_rel = self.qualified_symbol_to_file[qual_sym]
+                    matched_files.add(f_rel)
+                    self._expand_class_methods(f_rel, qual_sym, matched_symbols)
                 elif clean in self.symbol_to_files:
                     def_files = sorted(self.symbol_to_files[clean])
                     if len(def_files) > 1:
@@ -1136,6 +1312,7 @@ class CodeGraph:
                         qual_sym = self._file_def_to_qual.get((f_rel, clean))
                         if qual_sym:
                             matched_symbols.add(qual_sym)
+                            self._expand_class_methods(f_rel, qual_sym, matched_symbols)
 
         # Find impacted files via imports (1-hop and 2-hop)
         impacted_files: set[str] = set(matched_files)
@@ -1628,6 +1805,7 @@ def audit_ast_diff(
     # 3. Dangerous node patterns inspection
     dangerous_calls = {
         "os.system",
+        "os.popen",
         "subprocess.Popen",
         "subprocess.run",
         "subprocess.call",
@@ -1636,9 +1814,18 @@ def audit_ast_diff(
         "__import__",
     }
 
+    # Extend suppressed lines to start lines of multiline calls whose closing line has `# noqa`.
+    for node in ast.walk(new_tree):
+        if isinstance(node, ast.Call):
+            s_ln = getattr(node, "lineno", -1)
+            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+            if e_ln in suppressed_lines and s_ln > 0:
+                suppressed_lines.add(s_ln)
+
     def _is_node_suppressed(node: ast.AST) -> bool:
         lineno = getattr(node, "lineno", -1)
-        return lineno in suppressed_lines
+        end_lineno = getattr(node, "end_lineno", lineno) or lineno
+        return lineno in suppressed_lines or end_lineno in suppressed_lines
 
     safe_subprocess_lines: set[int] = set()
 
@@ -1727,49 +1914,56 @@ def audit_ast_diff(
             builder = CpgBuilder(new_code, file_path=file_path)
             _, _, dfg_edges = builder.build(fn_module)
 
-            adj: dict[str, list[DfgEdge]] = {}
+            adj: dict[tuple[str, int], list[DfgEdge]] = {}
             for edge in dfg_edges:
-                adj.setdefault(edge.source_var, []).append(edge)
+                adj.setdefault((edge.source_var, edge.source_line), []).append(edge)
 
-            # Formal parameters defined within this callable scope are the
-            # only taint sources (nested defs stay inside this subgraph).
-            param_sources: list[str] = []
+            # Collect formal parameter (name, def_line) pairs for fn_node and any nested defs.
+            param_sources: list[tuple[str, int]] = []
             for item in ast.walk(fn_node):
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for arg_name in iter_arg_names(item.args):
                         if is_method and item is fn_node and arg_name in ("self", "cls"):
                             continue
-                        if arg_name not in param_sources:
-                            param_sources.append(arg_name)
+                        key = (arg_name, item.lineno)
+                        if key not in param_sources:
+                            param_sources.append(key)
 
-            # Trace reachable targets from parameters within this scope
-            for p in param_sources:
-                visited = {p}
-                queue = [p]
+            # Trace reachable targets from parameters scoped by exact (var, def_line)
+            for p_name, p_line in param_sources:
+                start = (p_name, p_line)
+                visited = {start}
+                queue = [start]
                 while queue:
                     curr = queue.pop(0)
                     for edge in adj.get(curr, []):
-                        nxt = edge.target_var
+                        nxt_key = (edge.target_var, edge.target_line)
                         abs_line = edge.target_line
                         if abs_line in suppressed_lines:
                             continue
-                        if nxt.startswith("call:subprocess.run@") and abs_line in safe_subprocess_lines:
+                        if edge.target_var.startswith("call:subprocess.run@") and abs_line in safe_subprocess_lines:
                             continue
-                        callee_name = nxt[5:].split("@", 1)[0] if nxt.startswith("call:") else ""
+                        callee_name = (
+                            edge.target_var[5:].split("@", 1)[0]
+                            if edge.target_var.startswith("call:")
+                            else ""
+                        )
                         if callee_name in (
                             "eval",
                             "exec",
+                            "__import__",
                             "builtins.eval",
                             "builtins.exec",
+                            "builtins.__import__",
                             "os.system",
                             "os.popen",
                         ) or callee_name.startswith(("subprocess.",)):
                             report.dangerous_nodes.append(
-                                f"检测到污点变量 `{p}` 流入危险函数 `{nxt}` (line {abs_line})"
+                                f"检测到污点变量 `{p_name}` 流入危险函数 `{edge.target_var}` (line {abs_line})"
                             )
-                        if nxt not in visited:
-                            visited.add(nxt)
-                            queue.append(nxt)
+                        if nxt_key not in visited:
+                            visited.add(nxt_key)
+                            queue.append(nxt_key)
     except Exception as exc:
         raise RuntimeError(f"AST audit internal error in {file_path}: {exc}") from exc
 
