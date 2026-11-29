@@ -31,6 +31,54 @@ _UUID_RE = re.compile(
 )
 _TMPNAME_RE = re.compile(r"\btmp[A-Za-z0-9]{7,12}\b")
 
+# Strict PEP 508 subset allowlist for extra_dependencies.  Whitespace is only
+# permitted around comparison operators and commas -- never inside a package
+# name or an ``[extras]`` group.  This keeps the dependency list safe to pass
+# as positional arguments after a ``--`` separator (no option/URL/path
+# injection, no shell metacharacters).
+_EXTRA_DEP_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?: *(?:===|==|!=|<=|>=|~=|<|>) *[A-Za-z0-9.*+_!-]+"
+    r"(?: *, *(?:===|==|!=|<=|>=|~=|<|>) *[A-Za-z0-9.*+_!-]+)*)?$"
+)
+_EXTRA_DEP_FORBIDDEN_TOKENS = (
+    "://", "git+", "hg+", "svn+", "bzr+", "file:", "@", "..", "/", "\\",
+    ";", "&", "|", "$", "`",
+)
+
+
+def _validate_extra_dependency(spec: str) -> tuple[bool, str]:
+    """Fail-closed validation of a single PEP 508-style dependency specifier.
+
+    Returns ``(True, "")`` when *spec* is a plain package requirement (optionally
+    with ``[extras]`` and version specifiers) that is safe to pass as a pip/uv
+    positional argument.  Any option flag, URL/VCS/path marker, shell
+    metacharacter, control character, or malformed specifier yields
+    ``(False, reason)`` so the caller can abort before spawning a subprocess.
+    """
+    if not isinstance(spec, str):
+        return False, "依赖声明必须是字符串类型"
+    candidate = spec.strip()
+    if not candidate:
+        return False, "依赖声明不能为空"
+    # Reject all control characters (including CR/LF/TAB/NUL) up front.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        return False, f"依赖声明包含非法控制字符: {spec!r}"
+    if candidate.startswith("-"):
+        return False, f"依赖声明禁止以 '-' 开头（避免被解析为命令参数）: {candidate!r}"
+    for token in _EXTRA_DEP_FORBIDDEN_TOKENS:
+        if token in candidate:
+            return False, f"依赖声明包含禁止的注入特征 {token!r}: {candidate!r}"
+    # Whitespace inside a package name or an [extras] group is never legal.
+    # Only single ASCII spaces around operators/commas are tolerated by the
+    # strict regex below.
+    if "\t" in candidate:
+        return False, f"依赖声明包含非法空白符: {candidate!r}"
+    if not _EXTRA_DEP_SPEC_RE.fullmatch(candidate):
+        return False, f"依赖声明不符合 PEP 508 白名单格式: {candidate!r}"
+    return True, ""
+
 
 def get_preferred_python_interpreter() -> str:
     """Resolve preferred Python interpreter, honoring ADK_PYTHON environment variable if set."""
@@ -182,17 +230,29 @@ def parse_review_verdict_dict(raw_output: Any) -> dict[str, Any]:
     }
 
 
-def _find_venv_bin(base_dir: Path, tool_name: str) -> Path | None:
-    base = base_dir.resolve()
-    candidates = [
-        base / ".venv" / "bin" / tool_name,
-        base / ".venv" / "Scripts" / f"{tool_name}.exe",
-        base / "venv" / "bin" / tool_name,
-        base / "venv" / "Scripts" / f"{tool_name}.exe",
-    ]
-    for candidate in candidates:
+def _venv_tool_path(venv_dir: Path, tool_name: str) -> Path | None:
+    """Return the executable for *tool_name* directly inside a venv directory."""
+    for candidate in (
+        venv_dir / "bin" / tool_name,
+        venv_dir / "Scripts" / f"{tool_name}.exe",
+    ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
+    return None
+
+
+def _find_venv_bin(base_dir: Path, tool_name: str) -> Path | None:
+    """Locate an executable tool inside a base directory's virtual environments.
+
+    Read-only probe with priority ``.venv`` -> ``venv`` -> ``.adk/cache/venv``.
+    A stale/incomplete ``.venv`` directory without the requested tool is skipped
+    so later candidates (notably the isolated cache venv) still get a chance.
+    """
+    base = base_dir.resolve()
+    for venv_root in (base / ".venv", base / "venv", base / ".adk" / "cache" / "venv"):
+        found = _venv_tool_path(venv_root, tool_name)
+        if found is not None:
+            return found
     return None
 
 
@@ -249,30 +309,68 @@ def sync_worktree_dependencies_sync(
     repo_root: Path,
     extra_deps: Sequence[str] = (),
 ) -> tuple[bool, str]:
-    """Synchronously install extra_dependencies into the target worktree or repo venv."""
+    """Install validated extra_dependencies into an isolated worktree venv.
+
+    Dependency installation must never touch ``repo_root/.venv``: the host
+    repository's environment is shared across worktrees and runs.  When the
+    worktree has a healthy ``.venv`` we use it; otherwise we create and use
+    ``worktree/.adk/cache/venv`` as a private sandbox.  All specs are validated
+    up front (fail-closed) and passed after a ``--`` separator so they cannot be
+    interpreted as pip/uv options.
+    """
     if not extra_deps:
         return True, ""
 
+    # Fail-closed: validate every spec before touching the filesystem or
+    # spawning any subprocess.  A single invalid item aborts the whole batch.
+    validated: list[str] = []
+    for dep in extra_deps:
+        ok, err = _validate_extra_dependency(dep)
+        if not ok:
+            return False, f"拒绝非法增量依赖声明: {err}"
+        validated.append(dep.strip())
+
     uv_bin = shutil.which("uv")
+
+    # Select an installation target strictly inside the worktree.  Never fall
+    # back to repo_root/.venv -- that would pollute the shared host venv.
+    if (worktree / ".venv").is_dir() and _venv_tool_path(worktree / ".venv", "python") is not None:
+        target_venv = worktree / ".venv"
+    else:
+        target_venv = worktree / ".adk" / "cache" / "venv"
+
+    target_python = _venv_tool_path(target_venv, "python")
+    if target_python is None:
+        if uv_bin:
+            create_cmd = [uv_bin, "venv", "--seed", str(target_venv)]
+        else:
+            create_cmd = [sys.executable, "-m", "venv", str(target_venv)]
+        created = run_subprocess_sync(create_cmd, cwd=worktree, timeout_sec=120.0)
+        if created.timed_out or created.returncode != 0:
+            detail = (created.stderr or created.stdout or "").strip()
+            return False, (
+                f"创建隔离虚拟环境失败 (exit={created.returncode}, "
+                f"timed_out={created.timed_out}): {detail}"
+            )
+        target_python = _venv_tool_path(target_venv, "python")
+        if target_python is None:
+            return False, f"创建隔离虚拟环境后未找到可执行的 python: {target_venv}"
+
     if uv_bin:
-        cmd = [uv_bin, "pip", "install", *extra_deps]
-        venv_dir = worktree / ".venv" if (worktree / ".venv").is_dir() else repo_root / ".venv"
-        if venv_dir.is_dir():
-            cmd.extend(["--python", str(venv_dir)])
-        res = run_subprocess_sync(cmd, cwd=worktree, timeout_sec=120.0)
-        if res.returncode == 0:
-            return True, f"uv pip install 成功安装增量依赖: {list(extra_deps)}"
-        return False, f"uv pip install 失败 (exit={res.returncode}): {res.stderr}"
+        install_cmd = [
+            uv_bin, "pip", "install", "--python", str(target_venv), "--", *validated,
+        ]
+    else:
+        install_cmd = [str(target_python), "-m", "pip", "install", "--", *validated]
 
-    python_bin = _find_venv_bin(worktree, "python") or _find_venv_bin(repo_root, "python")
-    if python_bin:
-        cmd = [str(python_bin), "-m", "pip", "install", *extra_deps]
-        res = run_subprocess_sync(cmd, cwd=worktree, timeout_sec=120.0)
-        if res.returncode == 0:
-            return True, f"pip install 成功安装增量依赖: {list(extra_deps)}"
-        return False, f"pip install 失败 (exit={res.returncode}): {res.stderr}"
-
-    return True, "未检测到虚拟环境或 uv，跳过依赖同步"
+    res = run_subprocess_sync(install_cmd, cwd=worktree, timeout_sec=120.0)
+    if res.timed_out or res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        return False, (
+            f"pip install 失败 (exit={res.returncode}, "
+            f"timed_out={res.timed_out}): {detail}"
+        )
+    return True, f"成功安装增量依赖到隔离环境 {target_venv}: {validated}"
 
 
 async def sync_worktree_dependencies(
