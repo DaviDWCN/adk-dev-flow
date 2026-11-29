@@ -181,14 +181,73 @@ def install_pre_commit_hook(repo_root: Path) -> dict[str, Any]:
 DENY_EXIT_CODE = 17  # distinct from generic failures so the L2 hook can tell deny apart from infra errors
 
 
+def _read_check_code_flag(flow_root: Path) -> bool:
+    import json
+    import os
+
+    raw = os.environ.get("ADK_CHECK_CODE_ON_COMMIT")
+    if raw is None:
+        for cfg_name in ("config.local.json", "config.json"):
+            cfg_path = flow_root / ".adk" / cfg_name
+            if cfg_path.is_file():
+                try:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and "ADK_CHECK_CODE_ON_COMMIT" in data:
+                        raw = str(data["ADK_CHECK_CODE_ON_COMMIT"])
+                        break
+                except Exception:
+                    pass
+    return str(raw or "0").strip().lower() in ("1", "true", "yes")
+
+
+def check_code_doc_gate(flow_root: Path) -> tuple[bool, str]:
+    """Validate staged/working-tree CodeGraph <-> OKF doc consistency during pre-commit."""
+    import subprocess
+
+    try:
+        staged_res = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"],
+            cwd=str(flow_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            **no_window_kwargs(),
+        )
+        staged = [ln.strip() for ln in (staged_res.stdout or "").splitlines() if ln.strip()]
+    except Exception:
+        return True, ""
+
+    if not any(p.endswith((".py", ".md")) for p in staged):
+        return True, ""
+
+    from adk_dev_flow.ast_graph import CodeGraph
+    from adk_dev_flow.okf import validate_repo
+
+    with CodeGraph(flow_root) as cg:
+        cg.sync_working_tree()
+        report = validate_repo(flow_root, check_code=True, code_graph=cg)
+    if report.get("valid", True):
+        return True, ""
+    msgs = [f"{e['path']}: {e['message']}" for e in report.get("errors", [])[:5]]
+    return (
+        False,
+        "代码-图谱-文档一致性门禁拦截 (ADK_CHECK_CODE_ON_COMMIT=1):\n- "
+        + "\n- ".join(msgs),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry for the L2 pre-commit hook: python -m adk_dev_flow.enforcement.
 
     Exit codes: 0 allow, DENY_EXIT_CODE (17) deny, other non-zero = caller
     should treat as unknown/fail-open.
     """
+    import os
     import subprocess
     import sys
+
+    if os.environ.get("ADK_FLOW_ENFORCE", "").strip().lower() == "off":
+        return 0
 
     cwd = Path.cwd()
     flow_root = find_flow_root(cwd)
@@ -206,13 +265,18 @@ def main(argv: list[str] | None = None) -> int:
         branch = res.stdout.strip()
     except Exception:
         return 0
-    if not branch or branch == "HEAD":
-        return 0
-    allowed, reason = check_branch_binding(flow_root, branch)
-    if allowed:
-        return 0
-    print(reason, file=sys.stderr)
-    return DENY_EXIT_CODE
+    if branch and branch != "HEAD":
+        allowed, reason = check_branch_binding(flow_root, branch)
+        if not allowed:
+            print(reason, file=sys.stderr)
+            return DENY_EXIT_CODE
+
+    if _read_check_code_flag(flow_root):
+        doc_ok, doc_reason = check_code_doc_gate(flow_root)
+        if not doc_ok:
+            print(doc_reason, file=sys.stderr)
+            return DENY_EXIT_CODE
+    return 0
 
 
 if __name__ == "__main__":

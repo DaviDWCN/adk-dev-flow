@@ -16,6 +16,7 @@ from fastmcp import FastMCP
 
 from adk_dev_flow.dashboard import get_dashboard_html
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
+from adk_dev_flow.guard import is_path_under
 from adk_dev_flow.models import ReviewVerdict, SpecContract
 from adk_dev_flow.state_store import ACTIVE_STATUSES, PRE_LOCK_STATUSES, StateStore, is_valid_transition
 from adk_dev_flow.subproc import no_window_kwargs, run_subprocess_safe
@@ -611,6 +612,29 @@ class FlowService:
                 return {
                     "error": "严格 Pre-Lock 门禁拦截：require_tdd_red=True 时缺少 flow_preflight_test 红灯 SHA-256 证据。"
                 }
+            raw_impacted_docs = (
+                spec.impact_analysis.get("impacted_docs")
+                if isinstance(spec.impact_analysis, dict)
+                else None
+            ) or []
+            actionable_docs = [
+                str(d) for d in raw_impacted_docs if not str(d).startswith(".adk/specs/")
+            ]
+            if actionable_docs:
+                has_sync_note = bool((spec.doc_sync_note or "").strip())
+                doc_in_scope = any(
+                    is_path_under(doc, allowed)
+                    for doc in actionable_docs
+                    for allowed in spec.allowed_paths
+                )
+                if not has_sync_note and not doc_in_scope:
+                    return {
+                        "error": (
+                            "Pre-Lock 文档同步确认拦截：CodeGraph 检测到代码改动波及以下活跃文档 "
+                            f"{actionable_docs}。请在 allowed_paths + tasks 中纳入需同步更新的文档，"
+                            "或在 spec.doc_sync_note 填写确认说明后重新执行 flow_pre_critic。"
+                        )
+                    }
 
         # 1. Mutation Verification Gate: Objective verification of test effectiveness.
         # Only valid when baseline already implements the target logic (require_tdd_red=False);
@@ -712,6 +736,7 @@ class FlowService:
             ast_impact = {
                 "impacted_production_files": report.impacted_production_files,
                 "impacted_test_files": report.impacted_test_files,
+                "impacted_docs": report.impacted_docs,
                 "suggested_allowed_paths": report.suggested_allowed_paths,
                 "summary": report.summary,
             }

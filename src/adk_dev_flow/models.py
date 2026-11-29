@@ -81,6 +81,10 @@ class SpecContract(BaseModel):
         default=None,
         description="设计 Agent 产出的详细架构方案、数据契约及设计决策",
     )
+    doc_sync_note: str | None = Field(
+        default=None,
+        description="对 CodeGraph 识别的受影响文档（impacted_docs）的同步确认说明；若已将文档纳入 allowed_paths 修改可省略",
+    )
     impact_analysis: dict[str, Any] | None = Field(
         default=None,
         description="AST 代码图谱影响面分析结果（关联生产文件、测试集及受波及调用点）",
@@ -166,6 +170,8 @@ class SpecContract(BaseModel):
             meta["base_branch"] = self.base_branch
         if self.branch:
             meta["branch"] = self.branch
+        if self.doc_sync_note:
+            meta["doc_sync_note"] = self.doc_sync_note
         yaml_header = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
 
         def _format_task(t: AtomicTask) -> str:
@@ -302,6 +308,7 @@ class SpecContract(BaseModel):
             extra_dependencies=meta.get("extra_dependencies", []),
             tasks=tasks,
             design_doc=design_doc,
+            doc_sync_note=meta.get("doc_sync_note"),
         )
 
 

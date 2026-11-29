@@ -28,7 +28,7 @@ description: 当用户说“用标准流程/确定性流程开发”、“按流
 4. **前置双审与强制人工门禁（Step 3 Pre-Critic & Step 4 HITL Gate）**：
    - 调用 `flow_pre_critic(run_id=..., spec=...)` 或 `flow_pre_critic_from_file(run_id=..., spec_file_path=...)`（或 `execute_prelock_workflow`）执行 Step 3 只读 AI Critic 审查：核验设计方案、影响面与验收测试完整性（防弱断言与常量硬编码偷渡），绑定 `test_sha256` 与 `spec_digest` 后推进状态至 `PRE_CRITIC_REVIEWED`。
    - 向用户清晰展示方案全貌：**📐 设计方案 + 🧪 验收测试 + 🔴 真实红灯报错摘要 + 🧐 Step 3 Pre-Critic 审查报告**。
-   - **未获确认且未通过 Pre-Lock 门禁前，严禁调用锁定工具。** 用户明确确认后调用 `flow_lock_spec` 或 `flow_lock_spec_from_file` 冻结规约与防篡改签名（系统自动合并 `prelock_json` 证据并校验 `test_sha256` 未被篡改）。
+   - **未获确认且未通过 Pre-Lock 门禁前，严禁调用锁定工具。** 若 `impacted_docs` 命中了架构/指南/规则文档，须把需更新文档纳入 `allowed_paths` + `tasks`，或在 Spec 中填写 `doc_sync_note` 确认无需更新后再锁定。用户明确确认后调用 `flow_lock_spec` 或 `flow_lock_spec_from_file` 冻结规约与防篡改签名（系统自动合并 `prelock_json` 证据并校验 `test_sha256` 未被篡改）。
 5. **派发后台隔离沙箱施工（工兵 Agent）**：
    - 锁定成功后调用 `flow_dispatch(run_id=...)`，系统拉起后台独立 Git Worktree。
    - 测试文件被物理 Hash 锁定（只读隔离区，严禁工兵修改测试），工兵仅在 `allowed_paths` 白名单内受控编码。

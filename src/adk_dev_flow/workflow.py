@@ -387,6 +387,7 @@ def compute_spec_prelock_digest(spec: SpecContract) -> str:
         "title": spec.title,
         "summary": spec.summary,
         "design_doc": (spec.design_doc or "").strip(),
+        "doc_sync_note": (spec.doc_sync_note or "").strip(),
         "allowed_paths": list(spec.allowed_paths),
         "acceptance_test_path": spec.acceptance_test_path,
         "acceptance_test_code": spec.acceptance_test_code.replace("\r\n", "\n").strip(),
@@ -1855,15 +1856,14 @@ def build_dev_workflow(
 
                 if any(f.endswith((".py", ".md")) for f in changed_files):
                     from adk_dev_flow.ast_graph import CodeGraph
-                    from adk_dev_flow.okf import validate_code_doc_consistency
+                    from adk_dev_flow.okf import validate_repo
 
                     with CodeGraph(worktree) as doc_cg:
                         doc_cg.sync_git()
-                        doc_issues = validate_code_doc_consistency(worktree, code_graph=doc_cg)
+                        doc_report = validate_repo(worktree, check_code=True, code_graph=doc_cg)
                     doc_errors = [
-                        f"{issue.path}: {issue.message}"
-                        for issue in doc_issues
-                        if issue.level == "error"
+                        f"{err['path']}: {err['message']}"
+                        for err in doc_report.get("errors", [])
                     ]
                     if doc_errors:
                         ast_findings.append({

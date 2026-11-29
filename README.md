@@ -177,7 +177,7 @@ def test_lock_acquire_and_release():
 
 然后通过 `flow_lock_spec_from_file(run_id, ".adk/specs/issue-42.md")` 一键锁定并派发。
 
-> **OKF 解析边界说明**：`flow_lock_spec_from_file`（`SpecContract.from_okf_markdown`）解析 `issue_iid`、`title`、`summary`、`target_branch`、`base_branch`、`branch`、`allowed_paths`、`acceptance_test_path`、`acceptance_test_code`、`require_tdd_red`、`require_mutation_gate`、`spike`、`extra_dependencies`、`tasks` 与 `design_doc`（优先读 frontmatter，否则提取 `## Architecture Design` 区块）；运行时证据字段（`impact_analysis`、`red_evidence`、`pre_critic_report` 与 `mutation_report`）仍需通过 `flow_lock_spec` 传入结构化 `SpecContract`（完整端到端数据流见 [core-data-flow.md](docs/core-data-flow.md)）。
+> **OKF 解析边界说明**：`flow_lock_spec_from_file`（`SpecContract.from_okf_markdown`）解析 `issue_iid`、`title`、`summary`、`target_branch`、`base_branch`、`branch`、`allowed_paths`、`acceptance_test_path`、`acceptance_test_code`、`require_tdd_red`、`require_mutation_gate`、`spike`、`extra_dependencies`、`tasks`、`doc_sync_note` 与 `design_doc`（优先读 frontmatter，否则提取 `## Architecture Design` 区块）；运行时证据字段（`impact_analysis`、`red_evidence`、`pre_critic_report` 与 `mutation_report`）仍需通过 `flow_lock_spec` 传入结构化 `SpecContract`（完整端到端数据流见 [core-data-flow.md](docs/core-data-flow.md)）。
 
 ---
 
@@ -275,7 +275,8 @@ uv run adk web src --port 8000
 | `ADK_GIT_TIMEOUT` | `60` | 流水线内 git 命令的执行超时（秒） |
 | `ADK_MAX_DIFF_CHARS` | `12000` | 只读 Critic 审查（对 `locked_test_commit_sha..HEAD` 逐文件计算）Diff 组装的字符预算上限（由 `assemble_diff_blocks` 读取） |
 | `ADK_BRANCH_PATTERN` | 空 | 分支名模板（可用 `{iid}`、`{run_id}`、`{run_id6}`、`{title}`）；为空时用 `adk/issue-{iid}-{run_id6}` |
-| `ADK_FLOW_ENFORCE` | 空 | 设为 `off` 可豁免 commit 登记门禁，豁免会留痕到 `.adk/exemptions.log` |
+| `ADK_FLOW_ENFORCE` | 空 | 设为 `off` 可豁免 commit 登记及文档一致性门禁，豁免会留痕到 `.adk/exemptions.log` |
+| `ADK_CHECK_CODE_ON_COMMIT` | `0` | 设为 `1`（环境变量或 `.adk/config.json`）时，L2 `pre-commit` 在暂存 `.py`/`.md` 时同步执行 `CodeGraph` <-> OKF 文档一致性门禁 |
 | `ADK_DASHBOARD_PORT` | 按仓库路径派生 | Web UI 大屏模组使用的看板服务端口；未设置时每个仓库取 21000–28999 中的确定值 |
 
 ### 多项目共存配置 (`.adk/config.json`)

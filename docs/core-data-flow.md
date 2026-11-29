@@ -85,10 +85,10 @@ flowchart TD
    - `flow_pre_critic` / `flow_pre_critic_from_file`（Step 3）调用只读 `run_pre_critic_review`（`CodeBuddyLlm` + `PreCriticReport` Schema）审查设计、影响面、`impacted_docs` 与验收测试完整性，并绑定 `test_sha256` 与 `spec_digest` 写入 `runs.prelock_json`；通过时 CAS 推进至 `PRE_CRITIC_REVIEWED`（`highlight_critic=True`），拒绝则拦截锁定。上述 3 步亦可通过 ADK `build_prelock_workflow` / `execute_prelock_workflow` 作为整段 ADK 状态机子图执行，失败时将 `prelock_error` 写入 `prelock_json` 并在返回值包含 `error`，成功则停在 Step 4 HITL 前。
 3. **`flow_lock_spec` / `flow_lock_spec_from_file` (`mcp_server.py`, `models.py`)**：
    - 自动将 `runs.prelock_json` 中的 `impact_analysis`、`red_evidence`、`pre_critic_report` 与 `design_doc` 合并入 `SpecContract`。
-   - **防篡改与严格 Pre-Lock 门禁**：若存在 `red_evidence` 或已绑定哈希的 `pre_critic_report`，强制校验锁定测试与 `test_sha256`、`spec_digest` 一致（允许 OKF Markdown 末尾换行规范化）；`ADK_STRICT_PRELOCK=1`（默认）时拒绝跳过 `flow_analyze_impact -> flow_preflight_test -> flow_pre_critic` 的直跳锁定（内部测试可用 `strict_prelock=False`）。
+   - **防篡改与严格 Pre-Lock 门禁**：若存在 `red_evidence` 或已绑定哈希的 `pre_critic_report`，强制校验锁定测试与 `test_sha256`、`spec_digest`（含 `doc_sync_note`）一致（允许 OKF Markdown 末尾换行规范化）；`ADK_STRICT_PRELOCK=1`（默认）时拒绝跳过 `flow_analyze_impact -> flow_preflight_test -> flow_pre_critic` 的直跳锁定，且当 `impact_analysis["impacted_docs"]` 命中非 `DevSpec` 活跃文档时要求至少将相关文档纳入 `allowed_paths` 或填写 `doc_sync_note` 确认（内部测试可用 `strict_prelock=False`）。
    - `SpecContract` 静态校验：规范化路径、禁止 `..` 与受保护路径、`ast.parse` 语法检查、校验 `task.target_files` 均位于 `allowed_paths` 且不等于 `acceptance_test_path`。
    - **变异测试门禁**：`require_tdd_red=False` 时在锁前对全目标 `.py` 校验击杀率 `>= 85%`；`require_tdd_red=True` 且开启 `ADK_POST_GREEN_MUTATION=1` 时则在 `verify_python_node` 绿灯后执行确定性变异检验。
-   - **OKF 解析边界**：`flow_lock_spec_from_file` 调用 `SpecContract.from_okf_markdown()`，解析 YAML Frontmatter 与正文里的 `issue_iid`、`title`、`summary`、`target_branch`、`base_branch`、`branch`、`allowed_paths`、`acceptance_test_path`、`acceptance_test_code`、`require_tdd_red`、`require_mutation_gate`、`spike`、`extra_dependencies`、`tasks` 与 `design_doc`（优先读 `meta.design_doc`，否则提取正文 `## Architecture Design` 区块）；前置证据字段由 `prelock_json` 自动合并。
+   - **OKF 解析边界**：`flow_lock_spec_from_file` 调用 `SpecContract.from_okf_markdown()`，解析 YAML Frontmatter 与正文里的 `issue_iid`、`title`、`summary`、`target_branch`、`base_branch`、`branch`、`allowed_paths`、`acceptance_test_path`、`acceptance_test_code`、`require_tdd_red`、`require_mutation_gate`、`spike`、`extra_dependencies`、`tasks`、`doc_sync_note` 与 `design_doc`（优先读 `meta.design_doc`，否则提取正文 `## Architecture Design` 区块）；前置证据字段由 `prelock_json` 自动合并。
    - CAS 推进至 `SPEC_LOCKED` 并将完整 `spec.model_dump_json()` 写入 `runs.spec_json`。
 
 ### 3.2 阶段 B：沙箱搭建与锁定基线（`prepare_worktree_node`）
@@ -133,7 +133,7 @@ flowchart TD
 ### 3.5 阶段 E：静态硬门禁、只读 Critic 与交付（`publish_mr_node`）
 
 1. 自动 `git add -A -- . :(exclude).adk/cache` 并提交尚未提交的沙箱改动，随后将 `status` 转入 `REVIEWING`。
-2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；若变更含 `.py`/`.md`，同步运行 `validate_code_doc_consistency` 阻断破坏活跃 OKF 文档 `code_refs` 或失效符号引用的交付；内部异常严格 fail-closed 置 `ESCALATED`。
+2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；若变更含 `.py`/`.md`，同步运行 `validate_repo(..., check_code=True)` 校验 OKF Schema/ADR 对称性与 `CodeGraph` 锚点及相对 Markdown 链接一致性，拦截破坏文档引用的交付；内部异常严格 fail-closed 置 `ESCALATED`。
 3. 审查裁决优先级（Step 8 纯确定性，不再调用 AI Critic）：若测试桩注入了 `node_input` 中的 `approved` 结果则先过 `enforce_deterministic_verdict_guard`；否则若存在 `ast_findings` 直接由 AST+DFG+Symbol 硬门禁一票否决；否则确定性签发 `approved=True`（AI Critic 已专职前移至 Step 3 `flow_pre_critic`）。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
 5. **发布前安全不变量**：在检查 `if not verdict.approved` 通过前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。

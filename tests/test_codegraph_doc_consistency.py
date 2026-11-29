@@ -307,6 +307,174 @@ class TestDocCodeGraphM2Consistency(unittest.TestCase):
             self.assertIn("README.md", wf_rep.impacted_docs)
 
 
+class TestWorkflowDocSyncClosingGaps(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name).resolve()
+        _git(self.repo, "init", "-b", "main")
+        (self.repo / "src" / "engine").mkdir(parents=True)
+        (self.repo / "docs").mkdir(parents=True)
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "src" / "engine" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "src" / "engine" / "core.py").write_text(
+            "class Engine:\n    def run(self, x: int) -> int:\n        return 0\n",
+            encoding="utf-8",
+        )
+        (self.repo / "docs" / "engine-arch.md").write_text(
+            "---\n"
+            "type: ArchitectureDoc\n"
+            "title: 'Engine Architecture'\n"
+            "status: active\n"
+            "date: '2026-11-29'\n"
+            "code_refs:\n"
+            "  - src/engine/core.py\n"
+            "  - Engine.run\n"
+            "---\n\n# Engine\nUses `Engine.run`.\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "chore: baseline engine with active arch doc")
+        self.store = StateStore(self.repo)
+        self.forge = GitLabClient()
+        self.service = FlowService(self.repo, self.store, self.forge)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    async def test_flow_lock_spec_requires_doc_sync_note_or_allowed_doc_path_when_impacted_docs_exist(self) -> None:
+        """flow_lock_spec must require either doc_sync_note or impacted doc in allowed_paths."""
+        run_id = (await self.service.flow_init("Engine feature"))["run_id"]
+        spec = SpecContract(
+            title="Implement engine math",
+            summary="Return x * 2",
+            design_doc="Compute double in Engine.run.",
+            allowed_paths=["src/engine/"],
+            acceptance_test_path="tests/test_engine.py",
+            acceptance_test_code="from src.engine.core import Engine\ndef test_run():\n    assert Engine().run(3) == 6\n",
+            require_tdd_red=True,
+            require_mutation_gate=False,
+            tasks=[AtomicTask(id="T1", title="Engine", description="Double x", target_files=["src/engine/core.py"])],
+        )
+        with patch.dict(os.environ, {"ADK_WORKER_PROVIDER": "mock"}, clear=False):
+            imp = self.service.flow_analyze_impact(["src/engine/core.py"], run_id=run_id)
+            self.assertIn("docs/engine-arch.md", imp["impacted_docs"])
+            self.service.flow_preflight_test(spec.acceptance_test_path, spec.acceptance_test_code, run_id=run_id)
+            pc = await self.service.flow_pre_critic(run_id=run_id, spec=spec)
+            self.assertTrue(pc["approved"])
+
+            # Locking without doc_sync_note and without doc in allowed_paths must fail!
+            blocked = self.service.flow_lock_spec(run_id, spec)
+            self.assertIn("error", blocked)
+            self.assertIn("docs/engine-arch.md", blocked["error"])
+
+            # Providing doc_sync_note (and re-running Pre-Critic since spec changed) unlocks cleanly!
+            spec_with_note = spec.model_copy(
+                update={"doc_sync_note": "仅补全内部实现逻辑，Engine.run 公共契约与架构不变"}
+            )
+            pc2 = await self.service.flow_pre_critic(run_id=run_id, spec=spec_with_note)
+            self.assertTrue(pc2["approved"])
+            locked = self.service.flow_lock_spec(run_id, spec_with_note)
+            self.assertEqual(locked.get("status"), "SPEC_LOCKED")
+
+    def test_validate_code_doc_consistency_catches_broken_markdown_links(self) -> None:
+        """Relative Markdown links [label](path) inside active OKF docs must point to existing files."""
+        (self.repo / "docs" / "guide.md").write_text(
+            "---\n"
+            "type: OpsGuide\n"
+            "title: 'Guide'\n"
+            "status: active\n"
+            "date: '2026-11-29'\n"
+            "---\n\n"
+            "See [Valid](engine-arch.md) and [Broken](missing_doc.md#section) and [Ext](https://example.com).\n",
+            encoding="utf-8",
+        )
+        report = validate_repo(self.repo, check_code=True)
+        self.assertFalse(report["valid"])
+        err_text = " ".join(e["message"] for e in report["errors"])
+        self.assertIn("missing_doc.md", err_text)
+        self.assertNotIn("engine-arch.md", err_text)
+
+    async def test_step8_publish_mr_catches_invalid_okf_adr_symmetry(self) -> None:
+        """Step 8 publish_mr_node must veto broken OKF doc schema or ADR symmetry errors too."""
+        run_id = "okf-adr-veto-01"
+        self.store.create_run(run_id, issue_iid=88)
+        spec = SpecContract(
+            issue_iid=88,
+            title="Add ADR with broken supersedes backlink",
+            summary="Update docs cleanly",
+            allowed_paths=["docs/"],
+            acceptance_test_path="tests/test_doc.py",
+            acceptance_test_code="def test_doc():\n    assert True\n",
+            require_tdd_red=False,
+            require_mutation_gate=False,
+            tasks=[AtomicTask(id="T1", title="ADR", description="Add ADR", target_files=["docs/adr/0002-new.md"])],
+        )
+        self.store.update_run(run_id, status="SPEC_LOCKED", spec_json=spec.model_dump_json())
+
+        wf = build_dev_workflow(self.repo, self.store, self.forge, run_id=run_id)
+        prep_node = next(
+            item
+            for edge in wf.edges
+            for item in (edge if isinstance(edge, (list, tuple)) else [edge])
+            if callable(item) and item.__name__ == "prepare_worktree_node"
+        )
+        publish_node = next(
+            sub
+            for edge in wf.edges
+            for item in (edge if isinstance(edge, (list, tuple)) else [edge])
+            for sub in (item.values() if isinstance(item, dict) else [item])
+            if callable(sub) and sub.__name__ == "publish_mr_node"
+        )
+        prep_out = await prep_node(json.dumps({"spec": spec.model_dump()}))
+
+        wt = Path(prep_out["worktree"])
+        (wt / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+        (wt / "docs" / "adr" / "0001-old.md").write_text(
+            "---\ntype: ADR\nadr: 1\ntitle: 'Old'\nstatus: accepted\ndate: '2026-11-01'\n---\n\n# Old\n",
+            encoding="utf-8",
+        )
+        (wt / "docs" / "adr" / "0002-new.md").write_text(
+            "---\ntype: ADR\nadr: 2\ntitle: 'New'\nstatus: accepted\ndate: '2026-11-29'\nsupersedes: [1]\n---\n\n# New\n",
+            encoding="utf-8",
+        )
+        _git(wt, "add", "docs/adr")
+        _git(wt, "commit", "-m", "docs(adr): add broken symmetry")
+        self.store.update_run(run_id, status="VERIFYING")
+
+        res = await publish_node(prep_out)
+        self.assertEqual(res["status"], "ESCALATED")
+        self.assertIn("对称性破坏", str(res.get("reason") or res.get("error") or ""))
+
+    def test_enforcement_pre_commit_checks_code_doc_consistency_when_enabled(self) -> None:
+        """L2 enforcement.main() blocks commit when ADK_CHECK_CODE_ON_COMMIT=1 and doc refs broke."""
+        from adk_dev_flow.enforcement import DENY_EXIT_CODE, main as enforcement_main
+
+        # Break docs/engine-arch.md by renaming Engine.run in src/engine/core.py
+        (self.repo / "src" / "engine" / "core.py").write_text(
+            "class Engine:\n    def execute(self, x: int) -> int:\n        return x\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/engine/core.py")
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with patch.dict(os.environ, {"ADK_CHECK_CODE_ON_COMMIT": "1"}, clear=False):
+                rc = enforcement_main([])
+            self.assertEqual(rc, DENY_EXIT_CODE)
+
+            with patch.dict(
+                os.environ,
+                {"ADK_CHECK_CODE_ON_COMMIT": "1", "ADK_FLOW_ENFORCE": "off"},
+                clear=False,
+            ):
+                rc_bypass = enforcement_main([])
+            self.assertEqual(rc_bypass, 0)
+        finally:
+            os.chdir(old_cwd)
+
+
 class TestPipelineDocConsistencyM3(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

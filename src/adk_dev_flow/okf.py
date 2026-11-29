@@ -55,6 +55,7 @@ RETIRED_DOC_STATUSES = frozenset({"superseded", "archived", "deprecated", "disab
 
 _CODE_PATH_PREFIXES = ("src/", "tests/", "scripts/", "docs/", "mod/")
 _INLINE_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]+\]\(([^)\n]+)\)")
 _CODE_FENCE_STRIP_RE = re.compile(r"```[\s\S]*?```")
 _SYMBOL_REF_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|:)[A-Za-z_][A-Za-z0-9_]*)+$"
@@ -107,6 +108,7 @@ class DevSpecMeta(OkfBase):
     require_mutation_gate: bool = True
     spike: bool = False
     design_doc: str | None = None
+    doc_sync_note: str | None = None
     extra_dependencies: list[str] = Field(default_factory=list)
     allowed_paths: list[str] = Field(min_length=1)
     acceptance_test_path: str = Field(min_length=1)
@@ -574,13 +576,47 @@ def validate_code_doc_consistency(
                             f"正文引用了不存在或已失效的代码符号: `{sym_ref}`",
                         )
                     )
+
+            prose_only = _CODE_FENCE_STRIP_RE.sub("", body)
+            for m_link in _MD_LINK_RE.finditer(prose_only):
+                raw_target = m_link.group(1).strip()
+                if not raw_target:
+                    continue
+                target_tok = raw_target.split()[0].strip("<>")
+                if not target_tok or target_tok.startswith("#"):
+                    continue
+                if target_tok.startswith(("http://", "https://", "mailto:", "file://", "conversation://")):
+                    continue
+                if any(ch in target_tok for ch in "{}<>"):
+                    continue
+                rel_part = target_tok.split("#", 1)[0].strip()
+                if not rel_part:
+                    continue
+                resolved = (path.parent / rel_part).resolve()
+                try:
+                    resolved.relative_to(repo_root)
+                except ValueError:
+                    continue
+                if not resolved.exists():
+                    out_issues.append(
+                        OkfIssue(
+                            "error",
+                            rel,
+                            f"正文 Markdown 链接指向不存在的本地文件: `{target_tok}`",
+                        )
+                    )
     finally:
         if owns_graph:
             cg.close()
     return out_issues
 
 
-def validate_repo(repo_root: Path, *, check_code: bool = False) -> dict[str, Any]:
+def validate_repo(
+    repo_root: Path,
+    *,
+    check_code: bool = False,
+    code_graph: Any | None = None,
+) -> dict[str, Any]:
     """Validate every typed markdown document under repo_root.
 
     Errors: contract violations (missing required keys, internal
@@ -723,7 +759,7 @@ def validate_repo(repo_root: Path, *, check_code: bool = False) -> dict[str, Any
                     )
 
     if check_code:
-        validate_code_doc_consistency(repo_root, issues=issues)
+        validate_code_doc_consistency(repo_root, code_graph=code_graph, issues=issues)
 
     summary = {
         "okf_version": OKF_VERSION,
