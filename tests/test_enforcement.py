@@ -110,7 +110,7 @@ class TestBranchBinding(unittest.TestCase):
     def test_deny_when_no_run(self) -> None:
         allowed, reason = check_branch_binding(self.root, "76-doc-adr")
         self.assertFalse(allowed)
-        self.assertIn("flow_adopt(issue=76", reason)
+        self.assertIn("flow_adopt(issue_iid=76", reason)
 
     def test_deny_when_only_aborted_run(self) -> None:
         self._add_run("r1", 76, "ABORTED")
@@ -265,7 +265,7 @@ class TestHookScript(unittest.IsolatedAsyncioTestCase, unittest.TestCase):
         res = _run_hook(self._payload("git commit -m 'wip'"), self.repo)
         decision = json.loads(res.stdout)["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny")
-        self.assertIn("flow_adopt(issue=76", decision["permissionDecisionReason"])
+        self.assertIn("flow_adopt(issue_iid=76", decision["permissionDecisionReason"])
 
     def test_deny_zombie_spec_drafting_commit(self) -> None:
         from datetime import datetime, timedelta, timezone

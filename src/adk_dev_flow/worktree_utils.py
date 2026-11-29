@@ -9,7 +9,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from adk_dev_flow.guard import is_path_under, is_protected_path, strip_dot_slash
 from adk_dev_flow.subproc import run_subprocess_safe, run_subprocess_sync
@@ -302,6 +302,52 @@ def resolve_tool_command(
         return [sys_bin, *default_args]
 
     return [tool_name, *default_args]
+
+
+def _find_venv_site_packages(venv_dir: Path) -> list[Path]:
+    """Return existing site-packages directories inside *venv_dir* (Windows + POSIX)."""
+    candidates: list[Path] = []
+    win_sp = venv_dir / "Lib" / "site-packages"
+    if win_sp.is_dir():
+        candidates.append(win_sp)
+    lib_dir = venv_dir / "lib"
+    if lib_dir.is_dir():
+        for sp in sorted(lib_dir.glob("python*/site-packages")):
+            if sp.is_dir():
+                candidates.append(sp)
+    return candidates
+
+
+def build_worktree_subproc_env(
+    worktree: Path,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess env prioritizing worktree sources and isolated venv site-packages.
+
+    Ensures ``worktree/.adk/cache/venv`` packages remain importable even when tools such as
+    ``pytest`` fall back to ``repo_root/.venv``.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    wt = worktree.resolve()
+    candidates: list[str] = []
+    wt_src = wt / "src"
+    if wt_src.is_dir():
+        candidates.append(str(wt_src))
+    candidates.append(str(wt))
+    for venv_root in (wt / ".venv", wt / "venv", wt / ".adk" / "cache" / "venv"):
+        for sp in _find_venv_site_packages(venv_root):
+            candidates.append(str(sp))
+
+    existing_pypath = env.get("PYTHONPATH", "")
+    sep = ";" if os.name == "nt" else ":"
+    if existing_pypath:
+        for item in existing_pypath.split(sep):
+            if item:
+                candidates.append(item)
+
+    deduped = list(dict.fromkeys(candidates))
+    env["PYTHONPATH"] = sep.join(deduped)
+    return env
 
 
 def sync_worktree_dependencies_sync(

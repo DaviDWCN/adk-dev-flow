@@ -31,7 +31,7 @@ ISSUE_BRANCH_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 ADVICE = (
-    "便宜合规路径：调用 flow_adopt(issue={issue}, branch='{branch}') 收编现有工作，"
+    "便宜合规路径：调用 flow_adopt(issue_iid={issue}, branch='{branch}') 收编现有工作，"
     "或走完整 flow_init 建单。此检查只在 commit 时发生，不拦编辑与探索。"
 )
 

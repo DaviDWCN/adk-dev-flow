@@ -285,14 +285,34 @@ def build_plugin_bundle(
     # 6. sidecars/dashboard/sidecar.json (Antigravity Aux Pane UI Extension)
     sidecar_dir = target / "sidecars" / "dashboard"
     sidecar_dir.mkdir(parents=True, exist_ok=True)
-    sidecar_data = {
-        "command": "pythonw",
-        "args": [
-            "-m",
-            "adk_dev_flow.dashboard",
-            "--port",
-            "${port}"
-        ],
+    sidecar_file = sidecar_dir / "sidecar.json"
+    sc_command = "pythonw"
+    sc_args: list[str] = [
+        "-m",
+        "adk_dev_flow.dashboard",
+        "--port",
+        "${port}",
+    ]
+    sc_env: dict[str, str] | None = None
+    if not reset_mcp_config and sidecar_file.is_file():
+        try:
+            prev_sc = json.loads(sidecar_file.read_text(encoding="utf-8"))
+            if isinstance(prev_sc, dict):
+                cmd_val = prev_sc.get("command")
+                if isinstance(cmd_val, str) and cmd_val.strip():
+                    sc_command = cmd_val.strip()
+                args_val = prev_sc.get("args")
+                if isinstance(args_val, list) and args_val:
+                    sc_args = [str(a) for a in args_val]
+                env_val = prev_sc.get("env")
+                if isinstance(env_val, dict) and env_val:
+                    sc_env = {str(k): str(v) for k, v in env_val.items()}
+        except Exception:
+            pass
+
+    sidecar_data: dict[str, Any] = {
+        "command": sc_command,
+        "args": sc_args,
         "restart_policy": "always",
         "display_name": "ADK 像素工坊看板",
         "description": "ADK 确定性研发流水线像素卡通工人工位动画实时监控看板",
@@ -311,7 +331,9 @@ def build_plugin_bundle(
             ]
         }
     }
-    (sidecar_dir / "sidecar.json").write_text(
+    if sc_env is not None:
+        sidecar_data["env"] = sc_env
+    sidecar_file.write_text(
         json.dumps(sidecar_data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
@@ -371,11 +393,18 @@ def sync_mcp_tool_schemas(extra_dirs: list[Path] | None = None) -> list[str]:
     if extra_dirs:
         target_dirs.extend(extra_dirs)
 
+    expected_filenames = {f"{t.name}.json" for t in tools}
     written: list[str] = []
     for d in target_dirs:
         try:
             if d.parent.exists():
                 d.mkdir(parents=True, exist_ok=True)
+                for existing_json in d.glob("*.json"):
+                    if existing_json.name not in expected_filenames:
+                        try:
+                            existing_json.unlink()
+                        except OSError:
+                            pass
                 for t in tools:
                     schema_data = {
                         "name": t.name,
@@ -397,31 +426,39 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_source_runtime_fingerprint(repo_root: Path) -> str | None:
-    """Compute a deterministic digest of adk_dev_flow runtime code & templates under *repo_root*.
-
-    Returns ``None`` for external repositories that do not contain ``src/adk_dev_flow``.
-    """
-    pkg_dir = repo_root.resolve() / "src" / "adk_dev_flow"
-    if not pkg_dir.is_dir():
+def _hash_package_dir(pkg_dir: Path) -> str | None:
+    """Compute a deterministic digest of *.py and templates/** inside *pkg_dir*."""
+    resolved = pkg_dir.resolve()
+    if not resolved.is_dir():
         return None
     hasher = hashlib.sha256()
-    watched_files: list[Path] = []
-    for sub in sorted(pkg_dir.glob("*.py")):
-        watched_files.append(sub)
-    tpl_dir = pkg_dir / "templates"
+    watched_files: list[Path] = list(sorted(resolved.glob("*.py")))
+    tpl_dir = resolved / "templates"
     if tpl_dir.is_dir():
-        for sub in sorted(p for p in tpl_dir.rglob("*") if p.is_file()):
-            watched_files.append(sub)
+        watched_files.extend(sorted(p for p in tpl_dir.rglob("*") if p.is_file()))
     if not watched_files:
         return None
     for path in watched_files:
-        rel = path.relative_to(pkg_dir).as_posix()
+        rel = path.relative_to(resolved).as_posix()
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\x00")
         hasher.update(path.read_bytes())
         hasher.update(b"\x00")
     return hasher.hexdigest()
+
+
+def compute_runtime_package_fingerprint(package_dir: Path | None = None) -> str | None:
+    """Compute digest of the running adk_dev_flow package directory itself."""
+    target = package_dir if package_dir is not None else Path(__file__).resolve().parent
+    return _hash_package_dir(target)
+
+
+def compute_source_runtime_fingerprint(repo_root: Path) -> str | None:
+    """Compute a deterministic digest of adk_dev_flow runtime code & templates under *repo_root*.
+
+    Returns ``None`` for external repositories that do not contain ``src/adk_dev_flow``.
+    """
+    return _hash_package_dir(repo_root.resolve() / "src" / "adk_dev_flow")
 
 
 def _compare_bundle_against_source(root: Path, target_dir: Path) -> dict[str, Any]:

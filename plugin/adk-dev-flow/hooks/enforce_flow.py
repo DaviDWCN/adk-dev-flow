@@ -151,7 +151,7 @@ def main() -> int:
     deny(
         f"确定性研发约束：分支 `{branch}` 宣告了 issue #{issue}，但流程库中该 issue 没有有效 run"
         f"（ABORTED 不计；SPEC_DRAFTING 超过 {SPEC_DRAFTING_STALE_HOURS} 小时视同失效，init-and-forget 不构成豁免）。"
-        f"便宜合规路径：调用 flow_adopt(issue={issue}, branch='{branch}') 收编现有工作，"
+        f"便宜合规路径：调用 flow_adopt(issue_iid={issue}, branch='{branch}') 收编现有工作，"
         f"或走完整 flow_init 建单。此检查只在 commit 时发生，不拦编辑与探索。"
     )
     return 0

@@ -223,6 +223,43 @@ class TestPluginBuilder(unittest.TestCase):
         repo_status = check_plugin_sync_status(self.repo_root, check_global=False)
         self.assertTrue(repo_status["in_sync"], repo_status)
 
+    def test_build_plugin_bundle_preserves_custom_sidecar_and_prunes_stale_mcp_schemas(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "adk-dev-flow"
+            sidecar_path = target / "sidecars" / "dashboard" / "sidecar.json"
+            sidecar_path.parent.mkdir(parents=True)
+            custom_sidecar = {
+                "command": r"D:\workspace\adk-dev-flow\.venv\Scripts\pythonw.exe",
+                "args": ["-m", "adk_dev_flow.dashboard", "--port", "${port}"],
+                "env": {"PYTHONPATH": r"D:\workspace\adk-dev-flow\src"},
+                "restart_policy": "always",
+                "has_web_ui": True,
+            }
+            sidecar_path.write_text(json.dumps(custom_sidecar), encoding="utf-8")
+
+            build_plugin_bundle(self.repo_root, target)
+            preserved = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(preserved["command"], r"D:\workspace\adk-dev-flow\.venv\Scripts\pythonw.exe")
+            self.assertEqual(preserved["env"], {"PYTHONPATH": r"D:\workspace\adk-dev-flow\src"})
+
+            build_plugin_bundle(self.repo_root, target, reset_mcp_config=True)
+            reset_sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(reset_sc["command"], "pythonw")
+            self.assertNotIn("env", reset_sc)
+
+            # Stale tool schemas must be pruned during sync_mcp_tool_schemas
+            schema_dir = Path(tmp) / "mcp_schemas"
+            schema_dir.mkdir()
+            stale_file = schema_dir / "legacy_deleted_tool.json"
+            stale_file.write_text('{"name": "legacy_deleted_tool"}', encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=False):
+                written = sync_mcp_tool_schemas(extra_dirs=[schema_dir])
+            self.assertTrue(len(written) >= 20)
+            self.assertFalse(stale_file.exists(), "Stale obsolete tool JSON must be pruned during schema sync")
+
 
 if __name__ == "__main__":
     unittest.main()

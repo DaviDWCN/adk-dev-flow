@@ -280,6 +280,45 @@ class TestFlowServiceLifecycle(unittest.IsolatedAsyncioTestCase):
             act_drifted = svc.flow_active_runs()
             self.assertTrue(act_drifted.get("stale_runtime_warning"))
 
+    async def test_flow_service_detects_package_drift_on_external_repo_and_workflow_tools(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "pkg_adk"
+            (pkg_dir / "templates").mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text("__version__ = '0.2.3'\n", encoding="utf-8")
+            (pkg_dir / "templates" / "SKILL.md").write_text("# v1\n", encoding="utf-8")
+
+            ext_repo = Path(tmp) / "external_business_repo"
+            ext_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=ext_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=ext_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=ext_repo, check=True)
+            (ext_repo / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=ext_repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ext_repo, check=True)
+
+            store = StateStore(ext_repo)
+            with patch.object(self.mcp_server, "_RUNTIME_PACKAGE_DIR", pkg_dir):
+                svc = self.mcp_server.FlowService(ext_repo, store)
+                init_clean = await svc.flow_init("external repo task")
+                self.assertNotIn("stale_runtime_warning", init_clean)
+                run_id = init_clean["run_id"]
+
+                # Simulate editing adk-dev-flow source while MCP server serves an external repo
+                (pkg_dir / "templates" / "SKILL.md").write_text("# v2 drifted\n", encoding="utf-8")
+
+                init_drifted = await svc.flow_init("external repo task 2")
+                self.assertTrue(init_drifted.get("stale_runtime_warning"))
+
+                imp_drifted = svc.flow_analyze_impact(["app.py"], run_id=run_id)
+                self.assertTrue(imp_drifted.get("stale_runtime_warning"))
+
+                pf_drifted = svc.flow_preflight_test(
+                    "tests/test_app.py", "def test_app():\n    assert False\n", run_id=run_id
+                )
+                self.assertTrue(pf_drifted.get("stale_runtime_warning"))
+
 
 if __name__ == "__main__":
     unittest.main()

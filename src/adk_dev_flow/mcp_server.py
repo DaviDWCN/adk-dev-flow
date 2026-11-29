@@ -29,6 +29,9 @@ from adk_dev_flow.workflow import (
 from adk_dev_flow.worktree_utils import compute_sha256_bytes, matches_test_code_sha256
 
 
+_RUNTIME_PACKAGE_DIR = Path(__file__).resolve().parent
+
+
 def parse_epic_into_subtasks(epic_text: str, default_labels: list[str] | None = None) -> list[dict[str, Any]]:
     """Parse a macro epic/PRD requirement string into discrete atomic sub-issues."""
     cleaned = epic_text.strip()
@@ -141,28 +144,50 @@ class FlowService:
         # Mark any in-flight runs left over from a prior server restart as ESCALATED.
         self.recovered_runs = self.store.recover_orphaned_runs(grace_period_seconds=recovery_grace_period)
         try:
-            from adk_dev_flow.plugin_builder import compute_source_runtime_fingerprint
+            from adk_dev_flow.plugin_builder import (
+                compute_runtime_package_fingerprint,
+                compute_source_runtime_fingerprint,
+            )
 
+            self._startup_package_fingerprint = compute_runtime_package_fingerprint(_RUNTIME_PACKAGE_DIR)
             self._startup_source_fingerprint = compute_source_runtime_fingerprint(self.repo_root)
         except Exception:
+            self._startup_package_fingerprint = None
             self._startup_source_fingerprint = None
 
     def _check_runtime_code_drift(self) -> str | None:
-        """Detect on-disk source/template edits made after this FlowService process started."""
-        if not self._startup_source_fingerprint:
-            return None
+        """Detect on-disk package or repo source/template edits made after FlowService started."""
         try:
-            from adk_dev_flow.plugin_builder import compute_source_runtime_fingerprint
+            from adk_dev_flow.plugin_builder import (
+                compute_runtime_package_fingerprint,
+                compute_source_runtime_fingerprint,
+            )
 
-            current = compute_source_runtime_fingerprint(self.repo_root)
+            pkg_drifted = bool(
+                self._startup_package_fingerprint
+                and compute_runtime_package_fingerprint(_RUNTIME_PACKAGE_DIR)
+                != self._startup_package_fingerprint
+            )
+            repo_drifted = bool(
+                self._startup_source_fingerprint
+                and compute_source_runtime_fingerprint(self.repo_root)
+                != self._startup_source_fingerprint
+            )
         except Exception:
             return None
-        if current and current != self._startup_source_fingerprint:
+        if pkg_drifted or repo_drifted:
             return (
-                "检测到工作区 src/adk_dev_flow/ 源码或 SKILL.md 模板已于 MCP 进程启动后更新；"
+                "检测到 adk-dev-flow 源码或 SKILL.md 模板已于 MCP 进程启动后更新；"
                 "建议执行 `adk-dev-flow-sync-plugin` 并重载 MCP 进程/会话，以确保运行时逻辑与文档保持同步。"
             )
         return None
+
+    def _attach_drift_warning(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Attach non-blocking runtime drift advisory to tool response when source/templates changed."""
+        drift_warning = self._check_runtime_code_drift()
+        if drift_warning and isinstance(payload, dict):
+            payload["stale_runtime_warning"] = drift_warning
+        return payload
 
     def _register_task(self, run_id: str, task: asyncio.Task[None]) -> None:
         self.bg_tasks[run_id] = task
@@ -279,7 +304,7 @@ class FlowService:
         if forge_warning:
             result["forge_warning"] = forge_warning
             result["gitlab_warning"] = forge_warning
-        return result
+        return self._attach_drift_warning(result)
 
     async def flow_adopt(
         self,
@@ -777,7 +802,7 @@ class FlowService:
             res["mutation_report"] = mutation_dict
         if ast_impact:
             res["ast_impact"] = ast_impact
-        return res
+        return self._attach_drift_warning(res)
 
     def flow_analyze_impact(
         self,
@@ -811,7 +836,7 @@ class FlowService:
                 )
                 if moved:
                     result["status"] = "SPEC_DESIGNED"
-        return result
+        return self._attach_drift_warning(result)
 
     def _record_preflight_status(self, run_id: str) -> dict[str, Any]:
         """Move a Pre-Lock drafting or previously reviewed run to TEST_GENERATED."""
@@ -877,7 +902,7 @@ class FlowService:
                 store.clear_prelock_keys(run_id, "pre_critic_report", "prelock_error")
                 store.merge_prelock_data(run_id, red_evidence=evidence)
             evidence.update(self._record_preflight_status(run_id))
-        return evidence
+        return self._attach_drift_warning(evidence)
 
     def _load_spec_from_file(self, run_id: str, spec_file_path: str) -> tuple[SpecContract | None, str | None]:
         """Resolve an OKF Markdown spec path relative to the project root and parse it."""
@@ -1077,10 +1102,7 @@ class FlowService:
                 "流水线已熔断 (ESCALATED)。可通过 flow_resume 注入补充指令恢复，"
                 "或调用 flow_unlock / flow_abort 退出并解除主工作区锁定。"
             )
-        drift_warning = self._check_runtime_code_drift()
-        if drift_warning:
-            res["stale_runtime_warning"] = drift_warning
-        return res
+        return self._attach_drift_warning(res)
 
     def flow_unlock(self, run_id: str | None = None, force: bool = False) -> dict[str, Any]:
         """安全解除主工作区的只读锁定。按 run_id 精确取消/同步，多任务并发时不误删其他锁。"""
@@ -1338,10 +1360,7 @@ class FlowService:
             for r in runs
         ]
         res: dict[str, Any] = {"active_runs": items, "count": len(items)}
-        drift_warning = self._check_runtime_code_drift()
-        if drift_warning:
-            res["stale_runtime_warning"] = drift_warning
-        return res
+        return self._attach_drift_warning(res)
 
     def flow_dashboard(self, run_id: str | None = None) -> dict[str, Any]:
         """获取或生成用于像素工坊动画看板的运行态数据。"""

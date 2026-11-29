@@ -436,7 +436,7 @@ def create_dashboard_app(
             "short_sha": short,
             "subject": subject,
             "commit_time": when,
-            "hint": "该分支的工作未被任何活跃流程 run 认领。调用 flow_adopt(issue, branch) 收编，或走完整 flow_init。",
+            "hint": "该分支的工作未被任何活跃流程 run 认领。调用 flow_adopt(issue_iid, branch) 收编，或走完整 flow_init。",
         }
 
     async def _merged_after_abort(run: dict[str, Any]) -> bool | None:

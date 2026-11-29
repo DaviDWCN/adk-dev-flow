@@ -304,3 +304,58 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
             cmd_host = resolve_tool_command("pytest", ["-q"], worktree=empty_wt, repo_root=repo_root)
             self.assertIsNotNone(cmd_host)
             self.assertEqual(Path(cmd_host[0]).resolve(), host_bin.resolve())
+
+    def test_build_worktree_subproc_env_exposes_cache_venv_site_packages_to_pytest(self) -> None:
+        from adk_dev_flow.worktree_utils import build_worktree_subproc_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            (wt / "src").mkdir(parents=True)
+            win_sp = wt / ".adk" / "cache" / "venv" / "Lib" / "site-packages"
+            posix_sp = wt / ".adk" / "cache" / "venv" / "lib" / "python3.12" / "site-packages"
+            win_sp.mkdir(parents=True)
+            posix_sp.mkdir(parents=True)
+
+            env = build_worktree_subproc_env(wt, base_env={"PYTHONPATH": "/existing/extra"})
+            parts = env["PYTHONPATH"].split(";" if os.name == "nt" else ":")
+            self.assertEqual(Path(parts[0]).resolve(), (wt / "src").resolve())
+            self.assertEqual(Path(parts[1]).resolve(), wt.resolve())
+            resolved_parts = [str(Path(p).resolve()) for p in parts[:-1]]
+            self.assertIn(str(win_sp.resolve()), resolved_parts)
+            self.assertIn(str(posix_sp.resolve()), resolved_parts)
+            self.assertEqual(parts[-1], "/existing/extra")
+
+    def test_run_tdd_red_preflight_injects_worktree_pythonpath(self) -> None:
+        import asyncio
+        from adk_dev_flow.models import AtomicTask, SpecContract
+        from adk_dev_flow.workflow import run_tdd_red_preflight
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            wt = Path(tmp) / "wt"
+            root.mkdir()
+            cache_sp = wt / ".adk" / "cache" / "venv" / ("Lib" if os.name == "nt" else "lib/python3.12") / "site-packages"
+            cache_sp.mkdir(parents=True)
+            (wt / "src").mkdir(parents=True)
+            captured_env: list[dict[str, str]] = []
+
+            async def fake_safe(cmd, cwd=None, env=None, timeout_sec=120.0, stdin_text=None):
+                captured_env.append(dict(env or {}))
+                return SimpleNamespace(returncode=1, stdout="FAILED ... AssertionError", stderr="", timed_out=False)
+
+            spec = SpecContract(
+                title="T",
+                summary="S",
+                allowed_paths=["src/a.py"],
+                acceptance_test_path="tests/test_a.py",
+                acceptance_test_code="def test_a():\n    assert False\n",
+                tasks=[AtomicTask(id="T1", title="T", description="D", target_files=["src/a.py"])],
+            )
+            with patch("adk_dev_flow.workflow.resolve_tool_command", return_value=["pytest", "-q"]):
+                with patch("adk_dev_flow.workflow.run_subprocess_safe", side_effect=fake_safe):
+                    asyncio.run(run_tdd_red_preflight(spec, wt, root))
+
+            self.assertEqual(len(captured_env), 1)
+            pypath = captured_env[0].get("PYTHONPATH", "")
+            self.assertIn(str(cache_sp.resolve()), pypath)
+            self.assertIn(str((wt / "src").resolve()), pypath)

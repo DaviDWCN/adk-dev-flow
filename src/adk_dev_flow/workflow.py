@@ -31,9 +31,11 @@ from adk_dev_flow.worktree_utils import (
     _is_ephemeral_runtime_artifact,
     _parse_porcelain_paths,
     audit_worktree_changes,
+    build_worktree_subproc_env,
     compute_error_signature,
     compute_file_sha256,
     compute_sha256_bytes,
+    get_preferred_python_interpreter,
     parse_review_verdict_dict,
     resolve_tool_command,
     sanitize_worktree_state,
@@ -586,17 +588,9 @@ def run_isolated_tdd_red_preflight(
             placeholder_vars={"test_path": rel_norm},
         )
         if cmd is None or (len(cmd) >= 1 and cmd[0] == "pytest" and not shutil.which("pytest")):
-            cmd = [sys.executable, "-m", "pytest", "-q", str(target_file)]
+            cmd = [get_preferred_python_interpreter(), "-m", "pytest", "-q", str(target_file)]
 
-        env = os.environ.copy()
-        wt_src = run_dir / "src"
-        sep = ";" if os.name == "nt" else ":"
-        candidates = [str(wt_src)] if wt_src.is_dir() else [str(run_dir)]
-        if wt_src.is_dir():
-            candidates.append(str(run_dir))
-        if env.get("PYTHONPATH"):
-            candidates.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = sep.join(candidates)
+        env = build_worktree_subproc_env(run_dir, os.environ)
 
         try:
             proc = run_subprocess_sync(
@@ -1066,7 +1060,10 @@ async def run_tdd_red_preflight(
         )
 
     red_res = await run_subprocess_safe(
-        red_cmd, cwd=worktree, timeout_sec=timeout_sec
+        red_cmd,
+        cwd=worktree,
+        env=build_worktree_subproc_env(worktree, os.environ),
+        timeout_sec=timeout_sec,
     )
     if red_res.timed_out:
         raise RuntimeError(f"TDD 红灯预检超时（>{timeout_sec}s）")
@@ -1516,15 +1513,8 @@ def build_dev_workflow(
                 if not dep_ok:
                     failure_sections.append(f"[extra_dependencies sync_error]\n{dep_msg}")
 
-            # Step 2: Prepare subprocess environment with worktree sources prioritized in PYTHONPATH
-            subproc_env = dict(os.environ)
-            wt_src = worktree / "src"
-            candidates = [str(wt_src)] if wt_src.is_dir() else [str(worktree)]
-            sep = ";" if os.name == "nt" else ":"
-            existing_pypath = subproc_env.get("PYTHONPATH", "")
-            if existing_pypath:
-                candidates.append(existing_pypath)
-            subproc_env["PYTHONPATH"] = sep.join(candidates)
+            # Step 2: Prepare subprocess environment with worktree sources & cache venv site-packages
+            subproc_env = build_worktree_subproc_env(worktree, os.environ)
 
             # Step 3: Resolve commands inside target repository venv (or env overrides).
             lint_targets = [p for p in spec.allowed_paths if (worktree / p).exists()]

@@ -7,6 +7,8 @@ date: '2026-11-29'
 code_refs:
   - src/adk_dev_flow/mcp_server.py
   - src/adk_dev_flow/workflow.py
+  - src/adk_dev_flow/worktree_utils.py
+  - src/adk_dev_flow/plugin_builder.py
   - src/adk_dev_flow/state_store.py
   - src/adk_dev_flow/guard.py
   - src/adk_dev_flow/enforcement.py
@@ -98,7 +100,7 @@ flowchart TD
    - 基准分支取 `spec.base_branch or spec.target_branch`。仅当 `spec.base_branch` 显式指定且不存在时报错中止；未指定 `base_branch` 且 `target_branch` 建树失败时，先以 `git show-ref --verify --quiet refs/heads/<branch>` 探测同名残余分支，存在则直接挂载，否则从 `HEAD` 创建分支。
    - 记录写测试之前的 `base_sha`。
    - 写入 `acceptance_test_path` 并计算 `locked_test_sha256`，提交验收测试，再调用 `save_and_commit_spec_in_worktree` 提交 `.adk/specs/`，随后记录 **`locked_test_commit_sha`**（工兵真实变更的起点基线）。
-   - 若指定 `extra_dependencies`，在 worktree/主仓虚拟环境安装；若 `require_tdd_red=True` 且 `ADK_SKIP_TDD_RED != "1"`，在基线 worktree 再执行一次 `run_tdd_red_preflight`。
+   - 若指定 `extra_dependencies`，`sync_worktree_dependencies_sync` 通过 `_validate_extra_dependency` 做 PEP 508 白名单前置校验（拒绝参数/URL/路径/控制字符注入），仅装入健康 `worktree/.venv` 或隔离沙箱 `worktree/.adk/cache/venv`（100% 禁止回退 `repo_root/.venv`）并以 `--` 分隔符传参；若 `require_tdd_red=True` 且 `ADK_SKIP_TDD_RED != "1"`，携带 `build_worktree_subproc_env` 在基线 worktree 再执行一次 `run_tdd_red_preflight`。
 3. Resume 恢复路径（Worktree 已存在）：执行 `sanitize_worktree_state` 清理残留 `index.lock`，保留并按需回填缺失的 `base_sha`、`locked_test_sha256` 与 `locked_test_commit_sha`（检索 `docs(spec): append OKF specification` 或 `test: lock acceptance test` 提交），将 `attempt` 重置为 `0` 并消费一次 `human_hint`。
 
 ### 3.3 阶段 C：工兵上下文注入与隔离执行（`execute_worker_node`）
@@ -125,14 +127,14 @@ flowchart TD
    - 执行 `git ls-files -v` 拦截 `h`/`s`/`S`/`m` 索引隐藏标记；
    - 汇总 `git status --porcelain -uall --ignored=matching` 与 `git diff --name-only locked_test_commit_sha..HEAD`，过滤 `_is_ephemeral_runtime_artifact`（含 `.adk/cache/`、`__pycache__`、`.pytest_cache`、`.ruff_cache`、`.mypy_cache`、`.hypothesis`、`.venv`、`venv`、`.pyc/.pyo/.pyd`、`.coverage*`），校验所有触碰文件均在 `allowed_paths` 且非 `PROTECTED_PATHS`。
 2. **`zero_change` 空转检测**：对比 `(locked_test_commit_sha or base_sha)..HEAD` 与 `git status --porcelain -uall --ignored=matching` 时，同样过滤 `_is_ephemeral_runtime_artifact`（排除 `.adk/cache/cpg_cache.db`、`__pycache__`、`.pytest_cache` 等运行时产物），确保工兵未改任何有效文件时立即触发 `zero_change` 熔断。
-3. **验证命令执行**：优先在 `{worktree}/.venv` ➔ `{repo_root}/.venv` ➔ `uv run --project` ➔ `PATH` 解析 `ruff`（仅当 `allowed_paths` 中存在现存路径或显式配置 `ADK_LINT_CMD` 时运行）与 `pytest`，以及可选 `ADK_REGRESSION_CMD`，子进程 `PYTHONPATH` 优先指向 worktree。
+3. **验证命令执行**：若存在 `spec.extra_dependencies`，`verify_python_node` 先调用 `sync_worktree_dependencies` 并校验 `(dep_ok, dep_msg)`（失败即 Fail-Closed）。随后优先按 `worktree/.venv` ➔ `worktree/venv` ➔ `worktree/.adk/cache/venv` ➔ `repo_root/.venv` ➔ `uv run --project` ➔ `PATH` 解析 `ruff`（仅当 `allowed_paths` 中存在现存路径或显式配置 `ADK_LINT_CMD` 时运行）与 `pytest`（以及可选 `ADK_REGRESSION_CMD`）；所有子进程均使用 `build_worktree_subproc_env` 注入 `worktree/src`、worktree 及 `.venv`/`venv`/`.adk/cache/venv` 的 `site-packages` 到 `PYTHONPATH`，保证回退主仓 `pytest` 时也能导入隔离增量依赖。
 4. **日志与路由**：
    - 全绿：写入 `attempt_logs`（`worker_summary`、`worker_changed_files`），保持 `VERIFYING` 路由至 `passed -> publish_mr_node`。
    - 失败：调用 `compute_error_signature` 脱敏生成 16 位指纹并写回 `attempt_logs` 与 `runs`。触发 `zero_change`、连续两轮 `err_sig` 相同或 `next_attempt > ADK_MAX_RETRIES` 时 CAS 转 `ESCALATED` 并路由至 `escalated -> escalate_node`；否则转 `REPAIRING` 回流 `execute_worker_node`。
 
 ### 3.5 阶段 E：静态硬门禁、只读 Critic 与交付（`publish_mr_node`）
 
-1. 自动 `git add -A -- . :(exclude).adk/cache` 并提交尚未提交的沙箱改动，随后将 `status` 转入 `REVIEWING`。
+1. 先用 `git status --porcelain -uall` + `strip_dot_slash` + `_is_ephemeral_runtime_artifact` 过滤 `.adk/cache/` 等临时产物，再对真实变更文件逐项 `git add -A --` 并提交（避免 `.adk/` 被 `.gitignore` 忽略时触发否定 pathspec 报错），随后将 `status` 转入 `REVIEWING`。
 2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；若变更含 `.py`/`.md`，同步运行 `validate_repo(..., check_code=True)` 校验 OKF Schema/ADR 对称性与 `CodeGraph` 锚点及相对 Markdown 链接一致性，拦截破坏文档引用的交付；内部异常严格 fail-closed 置 `ESCALATED`。
 3. 审查裁决优先级（Step 8 纯确定性，不再调用 AI Critic）：若测试桩注入了 `node_input` 中的 `approved` 结果则先过 `enforce_deterministic_verdict_guard`；否则若存在 `ast_findings` 直接由 AST+DFG+Symbol 硬门禁一票否决；否则确定性签发 `approved=True`（AI Critic 已专职前移至 Step 3 `flow_pre_critic`）。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
@@ -141,16 +143,17 @@ flowchart TD
 
 ---
 
-## 4. 源码核查结果与已知残留边界（2026-11-28）
+## 4. 源码核查结果与已知残留边界（2026-11-29）
 
-以下核心优化已于 `2026-11-28` 完成 TDD 加固（见 [test_data_flow_optimizations.py](file:///d:/workspace/adk-dev-flow/tests/test_data_flow_optimizations.py)、[test_prelock_workflow_and_critic.py](file:///d:/workspace/adk-dev-flow/tests/test_prelock_workflow_and_critic.py) 与 [test_prelock_hardening_round2.py](file:///d:/workspace/adk-dev-flow/tests/test_prelock_hardening_round2.py)）：
-- `verify_python_node` 的 `zero_change` 检测已过滤 `_is_ephemeral_runtime_artifact`，不受 worktree 内 `.adk/cache/cpg_cache.db` 干扰；
-- `verify_python_node` 已优先将物理 `audit.touched_files` 回写至 `attempt_logs.changed_files` 与下一轮 `Repair Hint`；
-- `SpecContract.to_okf_markdown` / `from_okf_markdown` 与 `okf.DevSpecMeta` 已支持 `spike`、`require_mutation_gate` 与 `design_doc` 无损往返；
-- Pre-Lock 已实现 `runs.prelock_json` 证据持久化、隔离临时 Worktree 红灯预检（支持 `extra_dependencies`）、Step 3 `flow_pre_critic` / `flow_pre_critic_from_file`（绑定 `test_sha256` 与 `spec_digest`，重跑 preflight 自动作废旧审批）与 ADK 子图 `build_prelock_workflow`（向调用方传播 `error`），`flow_lock_spec` 默认强制校验 Pre-Lock 流程与 SHA-256；
-- Step 8 (`publish_mr_node`) 已移除 AI Critic 阻塞、清理报告中的旧 Critic 文案，并实现 push 后 MR API 失败保留 `head_sha` 与审计文件写/提交 fail-closed 保护。
+以下核心优化已完成 TDD 加固（见 [test_data_flow_optimizations.py](file:///d:/workspace/adk-dev-flow/tests/test_data_flow_optimizations.py)、[test_prelock_workflow_and_critic.py](file:///d:/workspace/adk-dev-flow/tests/test_prelock_workflow_and_critic.py)、[test_prelock_hardening_round2.py](file:///d:/workspace/adk-dev-flow/tests/test_prelock_hardening_round2.py)、[test_worktree_dep_isolation.py](file:///d:/workspace/adk-dev-flow/tests/test_worktree_dep_isolation.py) 与 [test_plugin_builder.py](file:///d:/workspace/adk-dev-flow/tests/test_plugin_builder.py)）：
+- `verify_python_node` 的 `zero_change` 检测已过滤 `_is_ephemeral_runtime_artifact`，不受 worktree 内 `.adk/cache/cpg_cache.db` 干扰，且会严格校验 `sync_worktree_dependencies` 返回值并在 Fail-Closed 时阻断误绿；
+- `sync_worktree_dependencies_sync` 已落地 PEP 508 白名单校验与 `worktree/.adk/cache/venv` 隔离，通过 `build_worktree_subproc_env` 将隔离 `site-packages` 挂载进 `run_isolated_tdd_red_preflight`、`run_tdd_red_preflight` 与 `verify_python_node` 的 `PYTHONPATH`；
+- `publish_mr_node` 已通过 `git status --porcelain -uall` + `_is_ephemeral_runtime_artifact` 过滤入库，修复 `.adk/` 被 `.gitignore` 忽略时的提交失败，并在推送后 MR API 失败时保留 `head_sha`、对审计文件写入/提交执行 fail-closed；
+- `CodeBuddyLlm`（`codebuddy_bridge.py`）已使用扁平 JSON 示例提示与 `"properties.*.value"` 纵深解包 + `raw_decode` 容错；
+- `plugin_builder.py` 与 `mcp_server.py` 已支持无损保留自定义 `mcp_config.json` / `sidecar.json` 启动配置、自动清理过时 MCP Schema 缓存、`--check` 同源一致性校验，以及包/工作区级运行期源码漂移提醒（`stale_runtime_warning`）；
+- `enforcement.py`、`enforce_flow.py` 与 `dashboard.py` 中的收编提示已统一对齐实际参数名 `issue_iid`。
 
 当前仍保留的边界：
 1. **已核实小边界**：
-   - `enforcement.py` / `enforce_flow.py` 拦截提示语写的参数名为 `flow_adopt(issue=..., branch=...)`，而 MCP 工具 `FlowService.flow_adopt` 实际签名参数名为 `issue_iid`。
-   - `ADK_PYTHON` 仅用于 `mutation.py` 变异沙箱，不作用于 `verify_python_node` 与 `flow_preflight_test`。
+   - `ADK_PYTHON` 主要作用于 `mutation.py` 变异沙箱与 `run_isolated_tdd_red_preflight` 无系统 `pytest` 时的回退；当工作区已解析出 `.venv`/`venv` 内的 `pytest` 可执行文件时，仍优先使用目标环境 `pytest`。
+   - `worktree/.venv` 若在无 `uv` 且内部本身缺失 `pip`（如无 `--seed` 的裸 `uv venv`）的环境下安装依赖，`python -m pip` 会失败并按 Fail-Closed 返回错误。
