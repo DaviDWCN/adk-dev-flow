@@ -978,7 +978,9 @@ class FlowService:
                 run_id,
                 last_error_log=f"[Critic] ⚠️ Step 3 前置双审未通过: {issues_str[:500]}",
             )
-        return {"run_id": run_id, "status": (store.get_run(run_id) or {}).get("status"), **report}
+        return self._attach_drift_warning(
+            {"run_id": run_id, "status": (store.get_run(run_id) or {}).get("status"), **report}
+        )
 
     async def flow_pre_critic_from_file(
         self,
@@ -1026,11 +1028,11 @@ class FlowService:
             execute_workflow_run(root, store, gl, run_id)
         )
         self._register_task(run_id, task)
-        return {
+        return self._attach_drift_warning({
             "run_id": run_id,
             "status": "RUNNING",
             "message": "ADK 确定性流水线已在后台隔离 Worktree 启动，请调用 flow_status 查询进度。",
-        }
+        })
 
     async def flow_resume(self, run_id: str, instruction: str) -> dict[str, Any]:
         hint = instruction.strip()
@@ -1064,11 +1066,11 @@ class FlowService:
             )
         )
         self._register_task(run_id, task)
-        return {
+        return self._attach_drift_warning({
             "run_id": run_id,
             "status": "RUNNING",
             "message": "已携人工补充指令在原隔离 Worktree 恢复流水线，请调用 flow_status 查询进度。",
-        }
+        })
 
     def flow_status(self, run_id: str) -> dict[str, Any]:
         _, store, _ = self._resolve_context(run_id=run_id)
@@ -1149,7 +1151,7 @@ class FlowService:
             }
             for r in runs
         ]
-        return {"runs": items, "count": len(items)}
+        return self._attach_drift_warning({"runs": items, "count": len(items)})
 
     async def _remove_worktree(self, worktree_path: str, repo_root: Path | None = None) -> str | None:
         root = repo_root or self.repo_root
@@ -1377,7 +1379,7 @@ class FlowService:
                 status_info = (
                     self.flow_status(recent[0]["run_id"])
                     if recent
-                    else {"status": "IDLE", "message": "暂无活跃任务"}
+                    else self._attach_drift_warning({"status": "IDLE", "message": "暂无活跃任务"})
                 )
 
         return {

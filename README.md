@@ -102,7 +102,7 @@ adk-dev-flow-init . --with-ci
 - `.adk/specs/template.md`：OKF 规约模版
 - `.adk/knowledge/index.md`：工程知识目录
 - `.adk/knowledge/rules/engineering_rules.md`：工程规约基线
-- `.gitignore`：追加 `.adk/state.db*`、`.adk/active_run.json`、`.adk/worktrees/`、`.adk/locks/`（只忽略运行态，保留规约与知识）
+- `.gitignore`：追加 `.adk/state.db*`、`.adk/workflow.db*`、`.adk/active_run.json`、`.adk/worktrees/`、`.adk/locks/`、`.adk/cache/`（只忽略运行态，保留规约与知识）
 
 ---
 

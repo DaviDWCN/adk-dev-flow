@@ -260,6 +260,30 @@ class TestPluginBuilder(unittest.TestCase):
             self.assertTrue(len(written) >= 20)
             self.assertFalse(stale_file.exists(), "Stale obsolete tool JSON must be pruned during schema sync")
 
+            # Also verify .codebuddy-plugin/plugin.json & README.md version drift is detected
+            sync_plugin_all(self.repo_root, install_global=False) if False else None
+            cb_pj = target / ".codebuddy-plugin" / "plugin.json"
+            cb_data = json.loads(cb_pj.read_text(encoding="utf-8"))
+            cb_data["version"] = "0.0.1"
+            cb_pj.write_text(json.dumps(cb_data), encoding="utf-8")
+            fake_root = Path(tmp) / "fake_root"
+            (fake_root / "src" / "adk_dev_flow" / "templates").mkdir(parents=True)
+            (fake_root / "pyproject.toml").write_text(
+                f'version = "{extract_pyproject_version(self.repo_root)}"\n', encoding="utf-8"
+            )
+            (fake_root / "plugin").mkdir()
+            build_plugin_bundle(fake_root, fake_root / "plugin" / "adk-dev-flow")
+            cb_fake = fake_root / "plugin" / "adk-dev-flow" / ".codebuddy-plugin" / "plugin.json"
+            cb_fake_data = json.loads(cb_fake.read_text(encoding="utf-8"))
+            cb_fake_data["version"] = "0.0.1"
+            cb_fake.write_text(json.dumps(cb_fake_data), encoding="utf-8")
+            st_cb = check_plugin_sync_status(fake_root, check_global=False)
+            self.assertFalse(st_cb["in_sync"])
+            self.assertTrue(
+                any(".codebuddy-plugin/plugin.json" in d for d in st_cb["repo_plugin"]["drifted_files"]),
+                st_cb,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

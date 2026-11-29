@@ -29,6 +29,7 @@ class TestCliInit(unittest.TestCase):
             self.assertIn(".adk/workflow.db*", gitignore.read_text(encoding="utf-8"))
             self.assertIn(".adk/exemptions.log", gitignore.read_text(encoding="utf-8"))
             self.assertIn(".adk/worktrees/", gitignore.read_text(encoding="utf-8"))
+            self.assertIn(".adk/cache/", gitignore.read_text(encoding="utf-8"))
 
             # Verify valid JSON templates and secure defaults
             mcp_data = json.loads(mcp_cfg.read_text(encoding="utf-8"))

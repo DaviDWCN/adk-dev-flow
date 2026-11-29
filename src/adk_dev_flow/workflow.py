@@ -322,6 +322,15 @@ async def run_readonly_critic_review(
         }
 
 
+def _resolve_pytest_fallback(cmd: list[str] | None, default_args: list[str]) -> list[str] | None:
+    """Replace bare `pytest` with `<preferred_python> -m pytest` when pytest is absent from PATH."""
+    if cmd is None:
+        return [get_preferred_python_interpreter(), "-m", "pytest", *default_args]
+    if len(cmd) >= 1 and cmd[0] == "pytest" and not shutil.which("pytest"):
+        return [get_preferred_python_interpreter(), "-m", "pytest", *cmd[1:]]
+    return cmd
+
+
 def parse_pre_critic_report_dict(raw_output: Any) -> dict[str, Any]:
     """Fail-closed parser for Step 3 PreCriticReport outputs."""
     from adk_dev_flow.worktree_utils import strip_markdown_code_fence
@@ -587,8 +596,7 @@ def run_isolated_tdd_red_preflight(
             env_override=os.environ.get("ADK_TDD_RED_CMD") or os.environ.get("ADK_TEST_CMD"),
             placeholder_vars={"test_path": rel_norm},
         )
-        if cmd is None or (len(cmd) >= 1 and cmd[0] == "pytest" and not shutil.which("pytest")):
-            cmd = [get_preferred_python_interpreter(), "-m", "pytest", "-q", str(target_file)]
+        cmd = _resolve_pytest_fallback(cmd, ["-q", str(target_file)]) or []
 
         env = build_worktree_subproc_env(run_dir, os.environ)
 
@@ -1552,6 +1560,8 @@ def build_dev_workflow(
                 placeholder_vars={"test_path": spec.acceptance_test_path},
             )
             if test_cmd is not None:
+                test_cmd = _resolve_pytest_fallback(test_cmd, ["-q", spec.acceptance_test_path])
+            if test_cmd is not None:
                 try:
                     test_res = await run_subprocess_safe(
                         test_cmd, cwd=worktree, env=subproc_env, timeout_sec=get_verify_timeout_sec()
@@ -1575,6 +1585,8 @@ def build_dev_workflow(
                     env_override=regression_override,
                     placeholder_vars={"test_path": spec.acceptance_test_path},
                 )
+                if reg_cmd is not None:
+                    reg_cmd = _resolve_pytest_fallback(reg_cmd, ["-q"])
                 if reg_cmd is not None:
                     try:
                         reg_res = await run_subprocess_safe(

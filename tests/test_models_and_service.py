@@ -319,6 +319,11 @@ class TestFlowServiceLifecycle(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(pf_drifted.get("stale_runtime_warning"))
 
+                listed_drifted = svc.flow_list(limit=5)
+                self.assertTrue(listed_drifted.get("stale_runtime_warning"))
+                dash_drifted = svc.flow_dashboard(run_id=run_id)
+                self.assertTrue(dash_drifted.get("structuredContent", {}).get("stale_runtime_warning"))
+
 
 if __name__ == "__main__":
     unittest.main()

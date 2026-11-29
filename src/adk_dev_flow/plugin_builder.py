@@ -477,14 +477,24 @@ def _compare_bundle_against_source(root: Path, target_dir: Path) -> dict[str, An
         }
 
     actual_version: str | None = None
-    pj = target / "plugin.json"
-    if pj.is_file():
-        try:
-            actual_version = str(json.loads(pj.read_text(encoding="utf-8")).get("version") or "")
-        except Exception:
-            actual_version = None
-    if actual_version != expected_version:
-        drifted.append(f"plugin.json (version {actual_version!r} != {expected_version!r})")
+    for manifest_rel in ("plugin.json", ".codebuddy-plugin/plugin.json"):
+        mf = target / manifest_rel
+        mf_version: str | None = None
+        if mf.is_file():
+            try:
+                mf_version = str(json.loads(mf.read_text(encoding="utf-8")).get("version") or "")
+            except Exception:
+                mf_version = None
+        if manifest_rel == "plugin.json":
+            actual_version = mf_version
+        if mf_version != expected_version:
+            drifted.append(f"{manifest_rel} (version {mf_version!r} != {expected_version!r})")
+
+    readme_file = target / "README.md"
+    if not readme_file.is_file():
+        drifted.append("README.md (missing)")
+    elif f"(v{expected_version})" not in readme_file.read_text(encoding="utf-8", errors="replace"):
+        drifted.append(f"README.md (missing v{expected_version})")
 
     tpl_dir = root / "src" / "adk_dev_flow" / "templates"
     expected_pairs: list[tuple[str, bytes]] = []

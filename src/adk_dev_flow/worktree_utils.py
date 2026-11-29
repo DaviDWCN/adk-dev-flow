@@ -388,7 +388,14 @@ def sync_worktree_dependencies_sync(
     target_python = _venv_tool_path(target_venv, "python")
     if target_python is None:
         if uv_bin:
-            create_cmd = [uv_bin, "venv", "--seed", str(target_venv)]
+            create_cmd = [
+                uv_bin,
+                "venv",
+                "--seed",
+                "--python",
+                get_preferred_python_interpreter(),
+                str(target_venv),
+            ]
         else:
             create_cmd = [sys.executable, "-m", "venv", str(target_venv)]
         created = run_subprocess_sync(create_cmd, cwd=worktree, timeout_sec=120.0)
@@ -412,9 +419,14 @@ def sync_worktree_dependencies_sync(
     res = run_subprocess_sync(install_cmd, cwd=worktree, timeout_sec=120.0)
     if res.timed_out or res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
+        hint = (
+            "（建议安装 uv 或使用 uv venv --seed 创建包含 pip 的虚拟环境）"
+            if "no module named pip" in detail.lower()
+            else ""
+        )
         return False, (
             f"pip install 失败 (exit={res.returncode}, "
-            f"timed_out={res.timed_out}): {detail}"
+            f"timed_out={res.timed_out}): {detail}{hint}"
         )
     return True, f"成功安装增量依赖到隔离环境 {target_venv}: {validated}"
 

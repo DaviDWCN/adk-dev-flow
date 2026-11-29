@@ -92,6 +92,7 @@ def init_target_repo(
                 ".adk/active_run.json",
                 ".adk/worktrees/",
                 ".adk/locks/",
+                ".adk/cache/",
             ],
         )
     )

@@ -129,7 +129,7 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
             self.assertEqual(len(recorded_cmds), 2, f"Expected venv create + install, got {recorded_cmds}")
             create_cmd, install_cmd = recorded_cmds
             isolated_venv = str((wt / ".adk" / "cache" / "venv").resolve())
-            self.assertEqual(create_cmd[:3], ["uv", "venv", "--seed"])
+            self.assertEqual(create_cmd[:4], ["uv", "venv", "--seed", "--python"])
             self.assertEqual(str(Path(create_cmd[-1]).resolve()), isolated_venv)
             self.assertEqual(install_cmd[:4], ["uv", "pip", "install", "--python"])
             self.assertEqual(str(Path(install_cmd[4]).resolve()), isolated_venv)
@@ -359,3 +359,69 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
             pypath = captured_env[0].get("PYTHONPATH", "")
             self.assertIn(str(cache_sp.resolve()), pypath)
             self.assertIn(str((wt / "src").resolve()), pypath)
+
+    def test_verify_python_node_falls_back_to_preferred_python_when_pytest_not_on_path(self) -> None:
+        import asyncio
+        from adk_dev_flow.models import AtomicTask, SpecContract
+        from adk_dev_flow.state_store import StateStore
+        from adk_dev_flow.workflow import build_dev_workflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "src" / "mypkg").mkdir(parents=True)
+            (root / "src" / "mypkg" / "__init__.py").write_text("x = 1\n", encoding="utf-8")
+            import subprocess
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            store = StateStore(root)
+            run_id = "fallback-py-01"
+            store.create_run(run_id)
+            spec = SpecContract(
+                title="Fallback pytest",
+                summary="Use ADK_PYTHON when bare pytest unavailable",
+                allowed_paths=["src/mypkg/"],
+                acceptance_test_path="tests/test_a.py",
+                acceptance_test_code="def test_a():\n    assert True\n",
+                require_tdd_red=False,
+                tasks=[AtomicTask(id="T1", title="T", description="D", target_files=["src/mypkg/__init__.py"])],
+            )
+            store.update_run(run_id, status="SPEC_LOCKED", spec_json=spec.model_dump_json())
+
+            from unittest.mock import MagicMock
+            fake_gl = MagicMock()
+            fake_gl.enabled = False
+            wf = build_dev_workflow(root, store, fake_gl, run_id=run_id)
+            verify_node = None
+            for edge in wf.edges:
+                for item in edge:
+                    items = item.values() if isinstance(item, dict) else (item if isinstance(item, (list, tuple)) else [item])
+                    for cand in items:
+                        if callable(cand) and cand.__name__ == "verify_python_node":
+                            verify_node = cand
+            self.assertIsNotNone(verify_node)
+
+            (root / "src" / "mypkg" / "__init__.py").write_text("x = 2\n", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            async def fake_safe(cmd, cwd=None, env=None, timeout_sec=120.0, stdin_text=None):
+                seen_cmds.append([str(c) for c in cmd])
+                return SimpleNamespace(returncode=0, stdout="1 passed", stderr="", timed_out=False)
+
+            with patch.dict(os.environ, {"ADK_PYTHON": r"C:\custom\venv\python.exe", "ADK_LINT_CMD": "skip"}, clear=False):
+                with patch(
+                    "adk_dev_flow.workflow.resolve_tool_command",
+                    side_effect=lambda tool, *a, **kw: None if tool == "ruff" else ["pytest", "-q", "tests/test_a.py"],
+                ):
+                    with patch("shutil.which", return_value=None):
+                        with patch("adk_dev_flow.workflow.audit_worktree_changes", return_value=SimpleNamespace(ok=True, violations=[], touched_files=["src/mypkg/__init__.py"])):
+                            with patch("adk_dev_flow.workflow.run_subprocess_safe", side_effect=fake_safe):
+                                asyncio.run(verify_node({"spec": spec.model_dump(), "worktree": str(root), "attempt": 0, "locked_test_sha256": "abc", "locked_test_commit_sha": "HEAD", "worker_summary": "ok", "worker_changed_files": ["src/mypkg/__init__.py"]}))
+
+            pytest_cmds = [c for c in seen_cmds if any("pytest" in tok for tok in c)]
+            self.assertTrue(pytest_cmds, f"verify_python_node should execute pytest command, saw {seen_cmds}")
+            self.assertEqual(pytest_cmds[0][:3], [r"C:\custom\venv\python.exe", "-m", "pytest"])
