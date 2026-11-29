@@ -387,7 +387,9 @@ def extract_doc_code_anchors(
                 continue
             norm_tok = token.replace("\\", "/")
             if norm_tok.startswith(_CODE_PATH_PREFIXES) and "/" in norm_tok:
-                body_paths.append(norm_tok.rstrip("/") if norm_tok.endswith("/") else norm_tok)
+                stripped_path = norm_tok.rstrip("/")
+                if "/" in stripped_path:
+                    body_paths.append(stripped_path)
                 continue
             if _looks_like_path_ref(norm_tok):
                 continue

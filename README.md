@@ -2,8 +2,16 @@
 type: OpsGuide
 title: 'adk-dev-flow 使用指南'
 status: active
-date: '2026-11-26'
+date: '2026-11-29'
 related_adrs: [1]
+code_refs:
+  - src/adk_dev_flow/cli.py
+  - src/adk_dev_flow/mcp_server.py
+  - src/adk_dev_flow/workflow.py
+  - src/adk_dev_flow/dashboard.py
+  - src/adk_dev_flow/plugin_builder.py
+  - src/adk_dev_flow/okf.py
+  - src/adk_dev_flow/ast_graph.py
 ---
 
 # adk-dev-flow
@@ -50,7 +58,7 @@ related_adrs: [1]
   - **Git Blob CAS 存储**：基于 Git Blob OID（`git hash-object` 标准 SHA-1）与 SHA-256 内容寻址，压缩持久化至本地 SQLite WAL 缓存（`.adk/cache/cpg_cache.db`；带 `schema_version` 校验，版本不一致时整库重建）。
   - **增量同步 (`CodeGraph.sync_git`)**：利用 `git ls-tree -r -z` 与 `git cat-file -p <oid>` 直接读取提交树内容，未变更文件 100% 缓存命中、未命中路径不读工作区；`CodeGraph` 默认启用 CAS 存储，`analyze_impact` 在 Git 仓库走 `sync_git()`（非 Git 仓库回退 `index_repo()`）。
   - **影响面（爆炸半径）推导**：根据目标文件或符号名，按文件导入关系推导一跳和两跳的依赖方，按模块限定符号表列出直接调用方（调用归属按「同文件定义 ➔ 全局唯一裸名 ➔ 未解析」逐级收敛），并推荐 `allowed_paths`。精度是文件级；裸名唯一时精确匹配，裸名重名时全部命中并在 `ImpactReport.ambiguous_symbols` 标出歧义来源，支持 `module:symbol` / `module.symbol` / `path:symbol` 限定查询收窄到指定模块。
-  - **代码骨架生成（Type Stub Skeleton）**：自动将函数/方法实现体切片为 `...`，递归保留类继承、嵌套闭包工具签名、完整类型注解与 Docstring，减少工兵的上下文 Token（设计时估计可省 65% 以上，未复核）并杜绝接口幻觉。
+  - **代码骨架生成（Type Stub Skeleton）**：自动将函数/方法实现体切片为 `...`，递归保留类继承、嵌套闭包工具签名、完整类型注解与 Docstring，减少工兵的上下文 Token（`scripts/deep_ast_audit.py` 实测 21 个核心模块平均压缩率 `69.0%`，可编译性与幂等性 100%）并杜绝接口幻觉。
   - **静态 AST Diff 与 DFG 污点安全门禁**：在 Critic 盲审前置检测公共 API 破坏性变更（删除公共符号、移除参数、新增无默认值参数）、语法错误、动态反射（`getattr`、`globals`）以及 DFG 污点检查，提供确定性硬约束。污点分析按顶层函数/类方法隔离作用域（排除 `self`/`cls`），覆盖独立表达式、赋值右侧与 `return` 语句中的 sink（放行非 shell 列表字面量 `subprocess.run([...])`），内部审计异常严格 fail-closed 向上抛出拦截发布。
   - 内建 `scripts/deep_ast_audit.py` 自检脚本（`sys.settrace` 动态调用轨迹与静态影响面的召回率、精确率对比，骨架的可编译性与幂等性检查，10 组对抗样本）。
   - **图谱三层的实际使用**（详见 `docs/cpg-cas-architecture.md` 第 6 节）：流水线使用 AST 符号表层与现场重建的 DFG 污点检查；CFG 边目前只作随库持久化，无外部读取方。
@@ -70,7 +78,7 @@ uv pip install -e ".[dev]"
 安装后提供 6 个 CLI 命令：
 - `adk-dev-flow`：FastMCP Server 入口
 - `adk-dev-flow-dashboard`：像素工坊实时动画 Web 监控看板与 SSE 推流服务
-- `adk-dev-flow-impact`：AST 影响面与爆炸半径分析工具（命令行直接查询调用拓扑）
+- `adk-dev-flow-impact`：AST 影响面与爆炸半径分析工具（命令行直接查询调用拓扑、受影响文档 `impacted_docs` 及 `--working-tree` 未提交改动叠加）
 - `adk-workflow-guard`：CodeBuddy `PreToolUse` 安全拦截钩子
 - `adk-dev-flow-init`：向目标业务仓库一键脚手架薄配置、OKF 规约模版与知识库结构
 - `adk-dev-flow-sync-plugin`：自动构建并同步 Antigravity / CodeBuddy 插件包资产
@@ -358,4 +366,4 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ## 核实记录
 
-2026-11-28 对照源码核实并完成 Pre-Lock 确定性迁移、Step 3 Pre-Critic 前移与 Step 8 去 AI 不确定性改造（详见 [core-data-flow.md](docs/core-data-flow.md)）：`StateStore` 新增 `prelock_json` 自动持久化影响面/红灯/前置审查证据；`flow_preflight_test` 在有 `HEAD` 时于隔离临时 Worktree 运行并绑定 `test_sha256`；新增 `flow_pre_critic`（Step 3）及 ADK Pre-Lock 子图 `build_prelock_workflow`；`flow_lock_spec` 默认启用 `ADK_STRICT_PRELOCK=1` 与防篡改哈希核验；`publish_mr_node` 移除 Step 8 AI Critic 阻塞并支持 `ADK_POST_GREEN_MUTATION=1` 绿灯后确定性变异校验。第 1、2、3、5、7、9 节的工具表、CLI 命令、脚手架产物、看板参数、环境变量表与插件结构，由 `tests/test_okf.py` 的漂移门禁持续校验。第 8 节模型天梯榜、骨架节省 Token 的比例与第 6 节的 `adk web` 命令为当时的估计或未复核，不在这份记录的保证范围内。看板集成通道的决策见 [ADR-0001](docs/adr/0001-dashboard-webui-channel.md)。
+2026-11-29 对照源码与 `CodeGraph` 自举审计核实并完成代码-图谱-文档双向同步（详见 [core-data-flow.md](docs/core-data-flow.md) 与 [cpg-cas-architecture.md](docs/cpg-cas-architecture.md)）：`StateStore` 新增 `prelock_json` 自动持久化影响面/红灯/前置审查证据；`flow_preflight_test` 在有 `HEAD` 时于隔离临时 Worktree 运行并绑定 `test_sha256`；新增 `flow_pre_critic` / `flow_pre_critic_from_file`（Step 3）及 ADK Pre-Lock 子图 `build_prelock_workflow`；`flow_lock_spec` 默认启用 `ADK_STRICT_PRELOCK=1` 与防篡改哈希核验；`publish_mr_node` 移除 Step 8 AI Critic 阻塞、接入 `okf.validate_code_doc_consistency` 代码-文档一致门禁，并支持 `ADK_POST_GREEN_MUTATION=1`；`CodeGraph` 支持相对导入与 `pkg/__init__.py` 解析、快照对齐骨架与 `ImpactReport.impacted_docs`。第 1、2、3、5、7、9 节的 CLI 命令与数量、脚手架产物、工具表（22 个）、看板参数、环境变量表、骨架实测压缩率（69.0%）与插件结构，均由 `tests/test_okf.py`（Gate G1–G7）与 `okf validate --check-code` 持续校验。第 8 节模型天梯榜与第 6 节 `adk web` 命令仍属历史参考快照。看板集成通道决策见 [ADR-0001](docs/adr/0001-dashboard-webui-channel.md)。

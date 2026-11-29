@@ -291,6 +291,21 @@ class TestDocCodeGraphM2Consistency(unittest.TestCase):
         report = validate_repo(REPO_ROOT, check_code=True)
         self.assertTrue(report["valid"], report["errors"])
 
+    def test_self_repo_precise_doc_code_binding(self) -> None:
+        """Bare root folder prose tokens like `src/` must not bloat impacted_docs across unrelated modules."""
+        with CodeGraph(REPO_ROOT) as cg:
+            cg.sync_git()
+            mut_rep = cg.analyze_impact(["src/adk_dev_flow/mutation.py"])
+            self.assertNotIn("docs/adr/0001-dashboard-webui-channel.md", mut_rep.impacted_docs)
+
+            dash_rep = cg.analyze_impact(["src/adk_dev_flow/dashboard.py"])
+            self.assertIn("docs/adr/0001-dashboard-webui-channel.md", dash_rep.impacted_docs)
+            self.assertIn("README.md", dash_rep.impacted_docs)
+
+            wf_rep = cg.analyze_impact(["src/adk_dev_flow/workflow.py"])
+            self.assertIn("docs/core-data-flow.md", wf_rep.impacted_docs)
+            self.assertIn("README.md", wf_rep.impacted_docs)
+
 
 class TestPipelineDocConsistencyM3(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

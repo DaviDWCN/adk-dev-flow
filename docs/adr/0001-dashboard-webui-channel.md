@@ -4,6 +4,8 @@ adr: 1
 title: '看板接入 CodeBuddy Web UI：采用模组中心常驻整页模组'
 status: accepted
 date: '2026-11-24'
+code_refs:
+  - src/adk_dev_flow/dashboard.py
 ---
 
 # ADR-0001：看板接入 CodeBuddy Web UI：采用模组中心常驻整页模组
