@@ -146,6 +146,89 @@ class TestCodeBuddyBridgeHelpers(unittest.TestCase):
         self.assertEqual(self.gitlab_mod.strip_draft_prefix("WIP: Add feature"), "Add feature")
         self.assertEqual(self.gitlab_mod.strip_draft_prefix("Normal MR"), "Normal MR")
 
+    def test_codebuddy_llm_schema_prompt_avoids_echo_and_unwraps_value_wrapped_schema(self) -> None:
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from google.adk.models.llm_request import LlmRequest
+        from google.genai import types
+        from adk_dev_flow.models import PreCriticReport
+
+        captured_prompts: list[str] = []
+
+        async def _run_with_stdout(stdout_payload: str) -> str:
+            captured_prompts.clear()
+
+            async def fake_subproc(cmd, cwd=None, env=None, timeout_sec=120.0, stdin_text=None):
+                captured_prompts.append(stdin_text or "")
+                return SimpleNamespace(returncode=0, stdout=stdout_payload, stderr="", timed_out=False)
+
+            llm = self.bridge.CodeBuddyLlm(model="hy4-flash-free", cli_bin="codebuddy")
+            req = LlmRequest(
+                model="hy4-flash-free",
+                contents=[types.Content(role="user", parts=[types.Part(text="review contract")])],
+                config=types.GenerateContentConfig(response_schema=PreCriticReport),
+            )
+            out_text = ""
+            with patch.object(self.bridge, "run_subprocess_safe", side_effect=fake_subproc):
+                async for resp in llm.generate_content_async(req, stream=False):
+                    if resp and resp.content and resp.content.parts:
+                        out_text = "".join(p.text for p in resp.content.parts if getattr(p, "text", None))
+            return out_text
+
+        schema_wrapped = json.dumps(
+            {
+                "description": "Structured Step 3 Pre-Lock Critic assessment",
+                "properties": {
+                    "approved": {"title": "Approved", "type": "boolean", "value": False},
+                    "consistency_score": {"type": "number", "value": 0.62},
+                    "requirement_coverage": {"type": "array", "value": ["req1"]},
+                    "anti_cheat_risk": {"type": "string", "value": "high"},
+                    "blocking_issues": {"type": "array", "value": ["missing negative test"]},
+                    "summary": {"type": "string", "value": "rejected"},
+                },
+            },
+            ensure_ascii=False,
+        )
+        unwrapped_text = asyncio.run(_run_with_stdout(schema_wrapped))
+        unwrapped = json.loads(unwrapped_text)
+        self.assertIs(unwrapped.get("approved"), False)
+        self.assertAlmostEqual(unwrapped.get("consistency_score"), 0.62)
+        self.assertEqual(unwrapped.get("blocking_issues"), ["missing negative test"])
+        self.assertEqual(unwrapped.get("summary"), "rejected")
+
+        # Prompt must present a flat JSON example rather than raw schema "properties" blob
+        self.assertTrue(captured_prompts)
+        self.assertNotIn('"properties": {', captured_prompts[0])
+        self.assertIn('"approved"', captured_prompts[0])
+
+        # Security / Fail-Closed: empty schema echo using only "default": true must NOT unwrap defaults
+        empty_schema_echo = json.dumps(
+            {
+                "description": "Schema echo without values",
+                "properties": {
+                    "approved": {"title": "Approved", "type": "boolean", "default": True},
+                    "summary": {"type": "string", "default": "auto"},
+                },
+            },
+            ensure_ascii=False,
+        )
+        raw_echo_text = asyncio.run(_run_with_stdout(empty_schema_echo))
+        parsed_echo = json.loads(raw_echo_text)
+        self.assertNotIn("approved", parsed_echo)
+
+    def test_extract_json_substring_ignores_trailing_prose_braces(self) -> None:
+        import json
+
+        raw = (
+            '分析结论如下：\n{"approved": true, "blocking_issues": [], "summary": "LGTM"}\n'
+            "附注：参数占位符形如 {foo} 不需要修改。"
+        )
+        extracted = self.bridge._extract_json_substring(raw)
+        parsed = json.loads(extracted)
+        self.assertTrue(parsed["approved"])
+        self.assertEqual(parsed["summary"], "LGTM")
+
 
 if __name__ == "__main__":
     unittest.main()

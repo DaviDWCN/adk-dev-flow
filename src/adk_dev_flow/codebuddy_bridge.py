@@ -79,6 +79,105 @@ def schema_to_json_schema(schema_obj: Any) -> dict[str, Any] | None:
     return None
 
 
+_EXAMPLE_PLACEHOLDERS: dict[str, Any] = {
+    "boolean": False,
+    "integer": 0,
+    "number": 0.0,
+    "string": "...",
+    "object": {},
+}
+
+
+def _example_value_for_schema(prop: Any) -> Any:
+    """Build a concise placeholder value for a JSON Schema property node."""
+    if not isinstance(prop, dict):
+        return "..."
+    prop_type = prop.get("type")
+    if isinstance(prop_type, list):
+        non_null = [t for t in prop_type if t != "null"]
+        prop_type = non_null[0] if non_null else "string"
+    if prop_type == "array":
+        items = prop.get("items")
+        return [_example_value_for_schema(items)]
+    if prop_type in _EXAMPLE_PLACEHOLDERS:
+        return _EXAMPLE_PLACEHOLDERS[prop_type]
+    if "enum" in prop and isinstance(prop["enum"], list) and prop["enum"]:
+        return prop["enum"][0]
+    return "..."
+
+
+def _format_schema_prompt(json_schema: dict[str, Any]) -> str:
+    """Format a flat JSON instance instruction so CLI models do not echo the JSON Schema itself."""
+    properties = json_schema.get("properties")
+    if not isinstance(properties, dict) or not properties:
+        desc = json_schema.get("description")
+        desc_line = f"（用途：{desc}）" if desc else ""
+        return (
+            f"\n\n【输出格式要求】请严格只输出一个扁平的纯 JSON 对象{desc_line}，"
+            "不得包含 Markdown 标记或额外解释。"
+        )
+
+    required = set(json_schema.get("required") or ())
+    example_obj: dict[str, Any] = {}
+    field_lines: list[str] = []
+    for name, prop in properties.items():
+        example_obj[name] = _example_value_for_schema(prop)
+        if not isinstance(prop, dict):
+            continue
+        p_type = prop.get("type", "any")
+        constraints: list[str] = [str(p_type)]
+        if name in required:
+            constraints.append("必填")
+        if "minimum" in prop or "maximum" in prop:
+            lo = prop.get("minimum", "-inf")
+            hi = prop.get("maximum", "+inf")
+            constraints.append(f"范围 {lo}..{hi}")
+        if "enum" in prop:
+            constraints.append(f"可选值 {prop['enum']}")
+        p_desc = prop.get("description") or prop.get("title") or ""
+        suffix = f"：{p_desc}" if p_desc else ""
+        field_lines.append(f"- `{name}` ({', '.join(constraints)}){suffix}")
+
+    fields_section = "\n".join(field_lines)
+    return (
+        "\n\n【输出格式要求】请直接输出一个扁平的纯 JSON 实例对象（禁止包含 Markdown 代码块或额外解释，"
+        "严禁原样返回 JSON Schema 的 `properties`/`title`/`type` 包装结构）。\n"
+        f"输出结构示例（保留下列顶层字段名并填入真实结果）：\n"
+        f"{json.dumps(example_obj, ensure_ascii=False)}\n"
+        f"字段说明：\n{fields_section}"
+    )
+
+
+def _unwrap_schema_instance_payload(
+    payload: Any,
+    json_schema: dict[str, Any] | None = None,
+) -> Any:
+    """Recover flat instance fields when an LLM wraps values inside echoed schema `properties`."""
+    if not isinstance(payload, dict):
+        return payload
+    props = payload.get("properties")
+    if not isinstance(props, dict) or not props:
+        return payload
+
+    expected_keys = (
+        set(json_schema["properties"].keys())
+        if isinstance(json_schema, dict) and isinstance(json_schema.get("properties"), dict)
+        else set()
+    )
+    if expected_keys and (expected_keys & set(payload.keys())):
+        return payload
+
+    extracted: dict[str, Any] = {}
+    for key, val in props.items():
+        if isinstance(val, dict):
+            if "value" in val:
+                extracted[key] = val["value"]
+        elif not expected_keys or key in expected_keys:
+            extracted[key] = val
+
+    return extracted if extracted else payload
+
+
 def _extract_json_substring(text: str) -> str:
     cleaned = strip_markdown_code_fence(text.strip())
     try:
@@ -105,6 +204,17 @@ def _extract_json_substring(text: str) -> str:
             return candidate
         except json.JSONDecodeError:
             pass
+
+    decoder = json.JSONDecoder()
+    pos = cleaned.find("{")
+    while pos != -1:
+        try:
+            obj, obj_end = decoder.raw_decode(cleaned, pos)
+            if isinstance(obj, dict):
+                return cleaned[pos:obj_end]
+        except json.JSONDecodeError:
+            pass
+        pos = cleaned.find("{", pos + 1)
 
     return cleaned
 
@@ -202,14 +312,12 @@ class CodeBuddyLlm(BaseLlm):
         has_schema = bool(
             llm_request.config and getattr(llm_request.config, "response_schema", None)
         )
+        json_schema: dict[str, Any] | None = None
         schema_prompt = ""
         if has_schema:
             json_schema = schema_to_json_schema(llm_request.config.response_schema)
             if json_schema is not None:
-                schema_prompt = (
-                    "\n\n【输出格式要求】请严格只输出一个符合以下 JSON 结构的纯 JSON 对象，不得包含任何 Markdown 标记或额外解释：\n"
-                    f"{json.dumps(json_schema, ensure_ascii=False)}"
-                )
+                schema_prompt = _format_schema_prompt(json_schema)
 
         full_prompt = (
             f"【审查规约】\n{system_instruction_text}\n\n" if system_instruction_text else ""
@@ -260,7 +368,10 @@ class CodeBuddyLlm(BaseLlm):
         text = _extract_json_substring(res.stdout) if has_schema else res.stdout
         if has_schema:
             try:
-                json.loads(text)
+                parsed_obj = json.loads(text)
+                unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
+                if unwrapped_obj is not parsed_obj:
+                    text = json.dumps(unwrapped_obj, ensure_ascii=False)
             except Exception:
                 text = json.dumps(
                     {
