@@ -64,23 +64,26 @@ class DynamicTracer:
         return self.trace_func
 
     def run_with_trace(self, callable_obj):
-        old_trace = sys.gettrace()
-        sys.settrace(self.trace_func)
+        old_prof = sys.getprofile()
+        sys.setprofile(self.trace_func)
         try:
             callable_obj()
         finally:
-            sys.settrace(old_trace)
+            sys.setprofile(old_prof)
 
 
 def run_dynamic_trace_experiment() -> dict[str, Any]:
     tracer = DynamicTracer(REPO_ROOT)
 
-    # Dynamically execute test_ast_graph and test_models_and_service
+    # Dynamically execute lightweight CodeGraph unit suites under setprofile (call-only)
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
 
     from tests.test_ast_graph import TestAstGraphSuite
-    suite.addTests(loader.loadTestsFromTestCase(TestAstGraphSuite))
+    from tests.test_codegraph_doc_consistency import TestCodeGraphM1Fidelity
+
+    for cls in (TestAstGraphSuite, TestCodeGraphM1Fidelity):
+        suite.addTests(loader.loadTestsFromTestCase(cls))
 
     # Run tests under tracer
     runner = unittest.TextTestRunner(stream=io.StringIO(), failfast=False)
@@ -88,9 +91,9 @@ def run_dynamic_trace_experiment() -> dict[str, Any]:
 
     # Evaluate against static CodeGraph on src/adk_dev_flow/ast_graph.py
     target_rel = "src/adk_dev_flow/ast_graph.py"
-    cg = CodeGraph(REPO_ROOT)
-    cg.index_repo()
-    static_report = cg.analyze_impact([target_rel])
+    with CodeGraph(REPO_ROOT) as cg:
+        cg.sync_working_tree()
+        static_report = cg.analyze_impact([target_rel])
 
     predicted_files = set(static_report.impacted_production_files + static_report.impacted_test_files)
 

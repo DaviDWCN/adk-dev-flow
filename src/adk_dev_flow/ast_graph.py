@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -20,6 +22,11 @@ from adk_dev_flow.cpg import (
     compute_content_hash,
     compute_git_blob_oid,
     iter_arg_names,
+)
+from adk_dev_flow.resource_graph import (
+    ResourceScanResult,
+    is_scannable_resource,
+    scan_resource_file,
 )
 
 
@@ -45,6 +52,7 @@ class SymbolDef:
     param_defaults: dict[str, str] = field(default_factory=dict)
     return_annotation: str | None = None
     is_local: bool = False
+    bases: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +68,7 @@ class SymbolDef:
             "param_defaults": dict(self.param_defaults),
             "return_annotation": self.return_annotation,
             "is_local": self.is_local,
+            "bases": list(self.bases),
         }
 
     @classmethod
@@ -82,6 +91,7 @@ class SymbolDef:
             param_defaults=d.get("param_defaults", {}),
             return_annotation=d.get("return_annotation"),
             is_local=d.get("is_local", False),
+            bases=list(d.get("bases", [])),
         )
 
 
@@ -127,9 +137,12 @@ class ImpactReport:
     impacted_test_files: list[str] = field(default_factory=list)
     suggested_allowed_paths: list[str] = field(default_factory=list)
     focused_allowed_paths: list[str] = field(default_factory=list)
+    focused_production_paths: list[str] = field(default_factory=list)
+    focused_test_paths: list[str] = field(default_factory=list)
     upstream_dependencies: list[str] = field(default_factory=list)
     impacted_callers: list[str] = field(default_factory=list)
     impacted_docs: list[str] = field(default_factory=list)
+    impacted_resources: list[str] = field(default_factory=list)
     summary: str = ""
     ambiguous_symbols: dict[str, list[str]] = field(default_factory=dict)
 
@@ -140,9 +153,12 @@ class ImpactReport:
             "impacted_test_files": self.impacted_test_files,
             "suggested_allowed_paths": self.suggested_allowed_paths,
             "focused_allowed_paths": self.focused_allowed_paths,
+            "focused_production_paths": self.focused_production_paths,
+            "focused_test_paths": self.focused_test_paths,
             "upstream_dependencies": self.upstream_dependencies,
             "impacted_callers": self.impacted_callers,
             "impacted_docs": list(self.impacted_docs),
+            "impacted_resources": list(self.impacted_resources),
             "summary": self.summary,
             "ambiguous_symbols": {k: list(v) for k, v in self.ambiguous_symbols.items()},
         }
@@ -364,6 +380,77 @@ class SymbolVisitor(ast.NodeVisitor):
 
         return params, defaults
 
+    def _prescan_class_attrs(self, cls_node: ast.ClassDef, cls_leaf: str) -> None:
+        """Pre-collect class annotations and self/cls attribute types across all methods."""
+        attr_map = self._class_attr_types.setdefault(cls_leaf, {})
+        attr_map.setdefault("self", cls_leaf)
+        attr_map.setdefault("cls", cls_leaf)
+
+        # Class body type annotations / direct assignments
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                t = self._resolve_alias_type(_extract_annotation_type_name(stmt.annotation))
+                if t:
+                    attr_map.setdefault(stmt.target.id, t)
+            elif isinstance(stmt, ast.Assign):
+                t = self._resolve_expr_type(stmt.value)
+                if t:
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            attr_map.setdefault(tgt.id, t)
+
+        # Method bodies (prioritize __init__ / setUp / __post_init__ first)
+        method_nodes = [
+            stmt
+            for stmt in cls_node.body
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        priority = {"__init__": 0, "__post_init__": 1, "setUp": 2, "asyncSetUp": 3}
+        method_nodes.sort(key=lambda m: priority.get(m.name, 10))
+
+        for mnode in method_nodes:
+            method_locals: dict[str, str] = {"self": cls_leaf, "cls": cls_leaf}
+            for arg in [*getattr(mnode.args, "posonlyargs", []), *mnode.args.args, *mnode.args.kwonlyargs]:
+                ann_t = self._resolve_alias_type(_extract_annotation_type_name(arg.annotation))
+                if ann_t:
+                    method_locals[arg.arg] = ann_t
+            self._var_types_stack.append(method_locals)
+            try:
+                stack: list[ast.AST] = list(mnode.body)
+                while stack:
+                    sub = stack.pop()
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(sub, ast.AnnAssign):
+                        ann_t = self._resolve_alias_type(_extract_annotation_type_name(sub.annotation))
+                        val_t = self._resolve_expr_type(sub.value)
+                        resolved_t = ann_t or val_t
+                        if (
+                            resolved_t
+                            and isinstance(sub.target, ast.Attribute)
+                            and isinstance(sub.target.value, ast.Name)
+                            and sub.target.value.id in ("self", "cls")
+                        ):
+                            attr_map.setdefault(sub.target.attr, resolved_t)
+                        elif resolved_t and isinstance(sub.target, ast.Name):
+                            method_locals.setdefault(sub.target.id, resolved_t)
+                    elif isinstance(sub, ast.Assign):
+                        val_t = self._resolve_expr_type(sub.value)
+                        if val_t:
+                            for tgt in sub.targets:
+                                if (
+                                    isinstance(tgt, ast.Attribute)
+                                    and isinstance(tgt.value, ast.Name)
+                                    and tgt.value.id in ("self", "cls")
+                                ):
+                                    attr_map.setdefault(tgt.attr, val_t)
+                                elif isinstance(tgt, ast.Name):
+                                    method_locals.setdefault(tgt.id, val_t)
+                    else:
+                        stack.extend(ast.iter_child_nodes(sub))
+            finally:
+                self._var_types_stack.pop()
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         name = node.name
         is_local = any(
@@ -380,6 +467,13 @@ class SymbolVisitor(ast.NodeVisitor):
         doc = ast.get_docstring(node)
         sig = self._extract_signature(node)
         decs = self._extract_decorators(node.decorator_list)
+        bases: list[str] = []
+        for base in node.bases:
+            bname = _get_call_name(base)
+            if bname:
+                resolved_b = self._resolve_alias_type(bname)
+                if resolved_b:
+                    bases.append(resolved_b)
 
         sym = SymbolDef(
             name=full_name,
@@ -390,6 +484,7 @@ class SymbolVisitor(ast.NodeVisitor):
             docstring=doc,
             decorators=decs,
             is_local=is_local,
+            bases=bases,
         )
         self.definitions[full_name] = sym
 
@@ -398,6 +493,7 @@ class SymbolVisitor(ast.NodeVisitor):
         self.current_class = full_name
         self.current_symbol = sym
         self.scope_stack.append(sym)
+        self._prescan_class_attrs(node, full_name.split(".")[-1])
 
         self.generic_visit(node)
 
@@ -509,7 +605,7 @@ class SymbolVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        call_name = _get_call_name(node.func)
+        call_name = _get_call_name(node.func, preserve_dynamic_receiver=True)
         resolved_name = call_name
         if isinstance(node.func, ast.Attribute):
             inferred_cls = self._resolve_expr_type(node.func.value)
@@ -566,14 +662,21 @@ class CodeGraph:
         self._file_def_to_qual: dict[tuple[str, str], str] = {}
         # qualified_target_symbol -> set of qualified caller symbol names
         self.reverse_symbol_calls: dict[str, set[str]] = {}
-        # qualified_caller_symbol -> set of unresolved called names
+        # qualified_caller_symbol -> set of truly unresolved repository-internal/dynamic called names
         self.unresolved_calls: dict[str, set[str]] = {}
+        # qualified_caller_symbol -> set of confirmed builtin / stdlib / third-party calls
+        self.external_calls: dict[str, set[str]] = {}
+        self._internal_resolved_count: int = 0
         # Source snapshot cache aligned with file_index/file_cpgs ('git' vs 'working_tree')
         self._file_sources: dict[str, str] = {}
         self._snapshot_mode: str = "working_tree"
         # Doc-Code linkage index: doc_rel_path -> referenced code files
         self.doc_to_code_files: dict[str, set[str]] = {}
         self.reverse_doc_deps: dict[str, set[str]] = {}
+        # Non-Python resource dependency graph
+        self.resource_index: dict[str, ResourceScanResult] = {}
+        self.reverse_resource_deps: dict[str, set[str]] = {}
+        self._resource_blobs: dict[str, str] = {}
 
     def close(self) -> None:
         """Close backing CPG store if open."""
@@ -725,8 +828,155 @@ class CodeGraph:
         short = dotted[4:] if dotted.startswith("src.") else dotted
         return short, dotted
 
-    def _build_dependencies(self) -> None:
-        """Resolve imports, build module-qualified symbol tables and reverse symbol calls."""
+    _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
+    _CONTAINER_PREFIXES: tuple[str, ...] = ("str.", "bytes.", "list.", "dict.", "set.", "tuple.")
+    _GENERIC_UNIMPORTED_METHODS: frozenset[str] = frozenset(
+        {
+            "get",
+            "set",
+            "pop",
+            "push",
+            "append",
+            "extend",
+            "insert",
+            "remove",
+            "clear",
+            "copy",
+            "update",
+            "keys",
+            "values",
+            "items",
+            "close",
+            "open",
+            "read",
+            "write",
+            "flush",
+            "run",
+            "main",
+            "start",
+            "stop",
+            "join",
+            "split",
+            "strip",
+            "replace",
+            "format",
+            "encode",
+            "decode",
+            "exists",
+            "resolve",
+            "cleanup",
+            "add",
+            "discard",
+            "sort",
+            "reverse",
+            "count",
+            "index",
+            "find",
+            "match",
+            "search",
+            "sub",
+            "dump",
+            "dumps",
+            "load",
+            "loads",
+            "model_dump",
+            "model_dump_json",
+            "model_validate",
+            "model_validate_json",
+            "validate",
+        }
+    )
+    _KNOWN_EXTERNAL_BASE_METHODS: dict[str, frozenset[str]] = {
+        "BaseModel": frozenset(
+            {
+                "model_dump",
+                "model_dump_json",
+                "model_validate",
+                "model_validate_json",
+                "model_copy",
+                "model_rebuild",
+                "dict",
+                "json",
+                "copy",
+                "parse_obj",
+                "schema",
+            }
+        ),
+        "TestCase": frozenset(
+            {
+                "setUp",
+                "tearDown",
+                "setUpClass",
+                "tearDownClass",
+                "addCleanup",
+                "subTest",
+                "fail",
+            }
+        ),
+        "NodeVisitor": frozenset({"visit", "generic_visit"}),
+        "NodeTransformer": frozenset({"visit", "generic_visit"}),
+        "Exception": frozenset({"with_traceback"}),
+    }
+
+    @staticmethod
+    def _is_external_call(
+        called: str,
+        external_import_roots: set[str],
+        external_import_leaves: set[str],
+        class_bases: dict[str, list[str]],
+        repo_symbol_names: dict[str, list[str]],
+    ) -> bool:
+        """Return True when called unambiguously targets a builtin, stdlib, or external package API."""
+        if called.startswith("<expr>."):
+            return False
+        if called in CodeGraph._BUILTIN_NAMES or called.startswith(CodeGraph._CONTAINER_PREFIXES):
+            return True
+        if "." in called:
+            head, tail = called.split(".", 1)
+            leaf_method = called.rsplit(".", 1)[1]
+            if head in CodeGraph._BUILTIN_NAMES and not tail:
+                return True
+            if head in sys.stdlib_module_names:
+                return True
+            if head in external_import_roots or head in external_import_leaves:
+                # Guard against shadowing if head is also defined as a repo class
+                if head not in repo_symbol_names:
+                    return True
+            # Inherited method on a repo class subclassing a known/external base (e.g. BaseModel.model_dump)
+            if head in class_bases:
+                for base in class_bases[head]:
+                    if leaf_method in CodeGraph._KNOWN_EXTERNAL_BASE_METHODS.get(base, ()):
+                        return True
+                    if base not in repo_symbol_names and leaf_method.startswith(("assert", "model_")):
+                        return True
+        else:
+            if called in sys.stdlib_module_names and called not in repo_symbol_names:
+                return True
+            if called in external_import_leaves and called not in repo_symbol_names:
+                return True
+        return False
+
+    def get_resolution_metrics(self) -> dict[str, Any]:
+        """Return repository-internal call resolution coverage and external call breakdown."""
+        internal_resolved = self._internal_resolved_count
+        external_ignored = sum(len(v) for v in self.external_calls.values())
+        truly_unresolved = sum(len(v) for v in self.unresolved_calls.values())
+        internal_total = internal_resolved + truly_unresolved
+        rate = (internal_resolved / internal_total) if internal_total > 0 else 1.0
+        return {
+            "internal_resolved": internal_resolved,
+            "external_ignored": external_ignored,
+            "truly_unresolved": truly_unresolved,
+            "internal_resolution_rate": round(rate, 4),
+        }
+
+    def _build_dependencies(
+        self,
+        *,
+        persist_edges: bool = True,
+        expected_commit_oid: str | None = None,
+    ) -> None:
+        """Resolve imports, module-qualified symbols, reverse calls, and non-Python resource links."""
         self.reverse_file_deps.clear()
         self.symbol_to_file.clear()
         self.symbol_to_files.clear()
@@ -735,12 +985,19 @@ class CodeGraph:
         self._file_def_to_qual.clear()
         self.reverse_symbol_calls.clear()
         self.unresolved_calls.clear()
+        self.external_calls.clear()
+        self.reverse_resource_deps.clear()
+        self._internal_resolved_count = 0
 
         # Build module-qualified symbol table and multi-value bare index
         ambiguous_dot_aliases: set[str] = set()
+        class_bases_by_leaf: dict[str, list[str]] = {}
         for rel, info in sorted(self.file_index.items()):
             short_mod, full_mod = self._path_to_module(rel)
-            for sym_name in info.definitions.keys():
+            for sym_name, sym_def in info.definitions.items():
+                if sym_def.kind == SymbolKind.CLASS and sym_def.bases:
+                    class_bases_by_leaf[sym_name.split(".")[-1]] = list(sym_def.bases)
+
                 qual_name = f"{short_mod}:{sym_name}"
                 if qual_name in self.qualified_symbol_to_file:
                     qual_name = f"{full_mod}:{sym_name}"
@@ -770,6 +1027,16 @@ class CodeGraph:
         for bad_dot in ambiguous_dot_aliases:
             self._qualified_aliases.pop(bad_dot, None)
 
+        # Pre-index all dotted suffixes of definitions in O(D) to eliminate O(C * D) scans
+        method_suffix_index: dict[str, list[str]] = {}
+        for (_f_rel, b_sym), q_key in self._file_def_to_qual.items():
+            if "." not in b_sym:
+                continue
+            parts = b_sym.split(".")
+            for idx in range(1, len(parts)):
+                suffix = ".".join(parts[idx:])
+                method_suffix_index.setdefault(suffix, []).append(q_key)
+
         # Build module-to-file resolver map (including package __init__.py entries)
         module_to_file: dict[str, str] = {}
         for rel in sorted(self.file_index.keys()):
@@ -786,6 +1053,9 @@ class CodeGraph:
         # Resolve imports and build reverse dependencies
         for rel, info in sorted(self.file_index.items()):
             info.internal_imports.clear()
+            internal_import_set: set[str] = set()
+            external_import_roots: set[str] = set()
+            external_import_leaves: set[str] = set()
             _, full_mod = self._path_to_module(rel)
             pkg_parts = full_mod.split(".")[:-1]
             for imp in info.imports:
@@ -817,13 +1087,17 @@ class CodeGraph:
                         break
 
                 if matched_file and matched_file != rel:
-                    info.internal_imports.append(matched_file)
+                    if matched_file not in internal_import_set:
+                        info.internal_imports.append(matched_file)
+                        internal_import_set.add(matched_file)
                     self.reverse_file_deps.setdefault(matched_file, set()).add(rel)
+                elif not imp.startswith("."):
+                    root_mod = imp.split(".", 1)[0]
+                    leaf_sym = imp.rsplit(".", 1)[-1]
+                    external_import_roots.add(root_mod)
+                    external_import_leaves.add(leaf_sym)
 
-            # Build reverse symbol calls with rule:
-            # 1. Definition in the caller's own file
-            # 2. Globally unique bare name across the repository
-            # 3. Otherwise record as unresolved
+            # Build reverse symbol calls with O(1) lookups & external noise isolation
             for sym_name, sym in info.definitions.items():
                 caller_qual = self._file_def_to_qual[(rel, sym_name)]
                 for called in sym.calls:
@@ -836,30 +1110,66 @@ class CodeGraph:
                         if len(local_matches) == 1:
                             target_qual = self._file_def_to_qual[(rel, local_matches[0])]
 
-                    if target_qual is None:
+                    if target_qual is None and not called.startswith("<expr>.") and not called.startswith(self._CONTAINER_PREFIXES):
                         global_files = self.symbol_to_files.get(called)
                         if global_files and len(global_files) == 1:
                             target_qual = self._file_def_to_qual[(global_files[0], called)]
                         elif global_files and len(global_files) > 1 and "." in called:
-                            imported_candidates = [f for f in global_files if f in info.internal_imports]
+                            imported_candidates = [f for f in global_files if f in internal_import_set]
                             if len(imported_candidates) == 1:
                                 target_qual = self._file_def_to_qual[(imported_candidates[0], called)]
                         elif not global_files:
-                            suffix_matches = [
-                                q_key
-                                for (f_rel, b_sym), q_key in self._file_def_to_qual.items()
-                                if b_sym.endswith(f".{called}")
-                            ]
+                            suffix_matches = method_suffix_index.get(called, ())
                             if len(suffix_matches) == 1:
-                                target_qual = suffix_matches[0]
+                                cand_qual = suffix_matches[0]
+                                cand_file = self.qualified_symbol_to_file.get(cand_qual, "")
+                                leaf_method = called.rsplit(".", 1)[-1]
+                                if cand_file in internal_import_set or (
+                                    "." in called and leaf_method not in self._GENERIC_UNIMPORTED_METHODS
+                                ) or (
+                                    "." not in called
+                                    and called not in self._GENERIC_UNIMPORTED_METHODS
+                                    and called not in self._BUILTIN_NAMES
+                                ):
+                                    target_qual = cand_qual
 
                     if target_qual is not None:
-                        self.reverse_symbol_calls.setdefault(target_qual, set()).add(caller_qual)
+                        callers_set = self.reverse_symbol_calls.setdefault(target_qual, set())
+                        if caller_qual not in callers_set:
+                            callers_set.add(caller_qual)
+                            self._internal_resolved_count += 1
+                    elif self._is_external_call(
+                        called,
+                        external_import_roots,
+                        external_import_leaves,
+                        class_bases_by_leaf,
+                        self.symbol_to_files,
+                    ):
+                        self.external_calls.setdefault(caller_qual, set()).add(called)
                     else:
                         self.unresolved_calls.setdefault(caller_qual, set()).add(called)
 
+        # Resolve non-Python resource edges (TOML/JSON/YAML/HTML/JS/TS -> repo files/symbols)
+        for res_path, res_scan in sorted(self.resource_index.items()):
+            for ref_p in res_scan.referenced_paths:
+                if ref_p != res_path:
+                    self.reverse_resource_deps.setdefault(ref_p, set()).add(res_path)
+            for ref_sym in res_scan.referenced_symbols:
+                target_py: str | None = None
+                if ref_sym in self._qualified_aliases:
+                    qual = self._qualified_aliases[ref_sym]
+                    target_py = self.qualified_symbol_to_file.get(qual)
+                else:
+                    mod_part = ref_sym.split(":", 1)[0]
+                    target_py = module_to_file.get(mod_part)
+                if target_py and target_py != res_path:
+                    self.reverse_resource_deps.setdefault(target_py, set()).add(res_path)
+
         # Persist resolved IMPORT / CALL edges to CAS CpgStore when active
-        if self.store is not None and self.file_cpgs:
+        if self.store is not None and persist_edges and self.file_cpgs:
+            if expected_commit_oid and self.store.get_last_edges_commit() == expected_commit_oid:
+                return
+
             persisted_edges: list[CpgEdge] = []
             active_blobs: set[str] = set()
             file_blobs: dict[str, str] = {}
@@ -895,6 +1205,7 @@ class CodeGraph:
                         )
                     )
             self.store.replace_repo_edges(persisted_edges, active_blobs)
+            self.store.set_last_edges_commit(expected_commit_oid)
 
     def _should_ignore_rel_path(
         self,
@@ -920,32 +1231,41 @@ class CodeGraph:
                     return True
         return False
 
+    def _is_resource_ignored(self, rel_path: str) -> bool:
+        parts = rel_path.replace("\\", "/").split("/")
+        return bool(set(parts).intersection(self.DEFAULT_IGNORE_DIRS))
+
     def index_repo(self, subdirs: list[str] | None = None) -> None:
-        """Scan and build code graph across the repository."""
+        """Scan and build code + resource graph across the repository."""
         self.file_index.clear()
         self.file_cpgs.clear()
+        self.resource_index.clear()
+        self._resource_blobs.clear()
         self._file_sources.clear()
         self._snapshot_mode = "working_tree"
 
         dirs_to_scan = [self.repo_root / s for s in subdirs] if subdirs else [self.repo_root]
 
         py_files: list[Path] = []
+        res_files: list[tuple[str, Path]] = []
         for d in dirs_to_scan:
             if not d.exists():
                 continue
             for root, dirs, files in os.walk(d):
                 dirs[:] = [name for name in dirs if name not in self.DEFAULT_IGNORE_DIRS]
                 for file in files:
+                    p = Path(root) / file
+                    try:
+                        rel_check = p.resolve().relative_to(self.repo_root).as_posix()
+                    except ValueError:
+                        rel_check = p.as_posix()
                     if file.endswith(".py"):
-                        p = Path(root) / file
-                        try:
-                            rel_check = p.resolve().relative_to(self.repo_root).as_posix()
-                        except ValueError:
-                            rel_check = p.as_posix()
                         if not self._should_ignore_rel_path(rel_check):
                             py_files.append(p)
+                    elif is_scannable_resource(rel_check) and not self._is_resource_ignored(rel_check):
+                        res_files.append((rel_check, p))
 
-        # 1. Parse all files
+        # 1. Parse Python files
         for p in py_files:
             try:
                 rel = p.resolve().relative_to(self.repo_root).as_posix()
@@ -955,29 +1275,36 @@ class CodeGraph:
             self.file_index[rel] = info
             self.file_cpgs[rel] = cpg
 
-        # 2. Build dependency relationships
+        # 2. Scan non-Python resources
+        all_indexed_paths = set(self.file_index.keys()) | {rel for rel, _ in res_files}
+        for rel, p in res_files:
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            scan = scan_resource_file(rel, content, all_indexed_paths)
+            if scan is not None:
+                self.resource_index[rel] = scan
+                self._resource_blobs[rel] = compute_git_blob_oid(content)
+
+        # 3. Build dependency relationships
         self._build_dependencies()
 
-    def sync_git(self, commit_sha: str | None = None) -> dict[str, int]:
-        """Incrementally synchronize AST and CPG graph with Git repository tree.
-
-        Uses git ls-tree to retrieve exact Git Blob OIDs.
-        Unchanged blobs hit the CAS cache (0 AST parsing overhead).
-        Only modified or new blobs trigger AST/CFG/DFG extraction.
-        """
+    def _sync_git_baseline(
+        self,
+        commit_sha: str | None = None,
+        *,
+        rebuild_deps: bool = True,
+        persist_edges: bool = True,
+    ) -> dict[str, int]:
+        """Internal Git-backed CAS sync allowing working-tree callers to defer dependency rebuilds."""
         import subprocess
-        import sys
 
-        # Windows: launch git child processes without a console window.
-        # On POSIX the creationflags key is not passed at all.
         run_kwargs: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         )
 
         # 0. Guard: repo_root must be a git repository root (i.e. contain .git).
-        # A plain directory, or a sub-directory of a repo (where ls-tree output
-        # would be relative to that sub-directory), is not syncable via the git
-        # tree — fall back to a full working-tree index instead.
         if not (self.repo_root / ".git").exists():
             self.index_repo()
             return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
@@ -1005,6 +1332,7 @@ class CodeGraph:
         if cached_snapshot is not None:
             current_tree_blobs = dict(cached_snapshot)
             current_repo_files = set(cached_snapshot.keys())
+            current_resource_blobs = dict(self.store.get_commit_resource_snapshot(commit_sha) or {})
         else:
             try:
                 res = subprocess.run(
@@ -1021,6 +1349,7 @@ class CodeGraph:
 
             all_tree_paths: set[str] = set()
             parsed_entries: list[tuple[str, str]] = []
+            resource_entries: list[tuple[str, str]] = []
             for entry in raw_output.split(b"\0"):
                 if not entry:
                     continue
@@ -1037,6 +1366,8 @@ class CodeGraph:
                 all_tree_paths.add(rel_path)
                 if rel_path.endswith(".py"):
                     parsed_entries.append((rel_path, blob_oid))
+                elif is_scannable_resource(rel_path):
+                    resource_entries.append((rel_path, blob_oid))
 
             current_tree_blobs = {}
             current_repo_files = set()
@@ -1046,11 +1377,15 @@ class CodeGraph:
                 current_repo_files.add(rel_path)
                 current_tree_blobs[rel_path] = blob_oid
 
-        # 3. Hydrate AST/CPG for each tracked Python blob
-        for rel_path, blob_oid in current_tree_blobs.items():
+            current_resource_blobs = {}
+            for rel_path, blob_oid in resource_entries:
+                if self._is_resource_ignored(rel_path):
+                    continue
+                current_resource_blobs[rel_path] = blob_oid
 
-            # Check CAS cache
-            cached_cpg = self.store.get_blob_cpg(blob_oid, ast_info_cls=FileAstInfo)
+        # 3. Hydrate AST (with lazy CFG/DFG flow) for each tracked Python blob
+        for rel_path, blob_oid in current_tree_blobs.items():
+            cached_cpg = self.store.get_blob_cpg(blob_oid, ast_info_cls=FileAstInfo, lazy_flow=True)
             if cached_cpg is not None:
                 cached_hits += 1
                 cached_cpg.file_path = rel_path
@@ -1061,11 +1396,6 @@ class CodeGraph:
                 self.file_cpgs[rel_path] = cached_cpg
                 self._file_sources.pop(rel_path, None)
             else:
-                # Cache miss: fetch the committed content from the git object
-                # store via cat-file. Never read the working tree — dirty
-                # content must not enter the cache under a clean blob OID
-                # (cache poisoning). On cat-file failure degrade to "" so this
-                # file simply fails to parse instead of poisoning the cache.
                 parsed_files += 1
                 try:
                     cat_res = subprocess.run(
@@ -1083,19 +1413,50 @@ class CodeGraph:
                 self.file_index[rel_path] = info
                 self.file_cpgs[rel_path] = cpg
 
-        # Remove deleted files from index
-        to_remove = [f for f in self.file_index if f not in current_repo_files]
-        for f in to_remove:
+        # 4. Hydrate tracked non-Python resources
+        known_repo_files = current_repo_files | set(current_resource_blobs.keys())
+        self._resource_blobs = dict(current_resource_blobs)
+        for res_path, res_oid in current_resource_blobs.items():
+            cached_res = self.store.get_resource_scan(res_oid)
+            if cached_res is not None:
+                res_obj = ResourceScanResult.from_dict(cached_res)
+                res_obj.file_path = res_path
+                self.resource_index[res_path] = res_obj
+            else:
+                try:
+                    cat_res = subprocess.run(
+                        ["git", "cat-file", "-p", res_oid],
+                        cwd=str(self.repo_root),
+                        capture_output=True,
+                        check=True,
+                        **run_kwargs,
+                    )
+                    res_text = cat_res.stdout.decode("utf-8", errors="replace")
+                except Exception:
+                    res_text = ""
+                res_scan = scan_resource_file(res_path, res_text, known_repo_files)
+                if res_scan is not None:
+                    self.resource_index[res_path] = res_scan
+                    self.store.put_resource_scan(res_oid, res_path, res_scan.to_dict())
+
+        # Remove deleted Python & resource files from index
+        for f in [f for f in self.file_index if f not in current_repo_files]:
             self.file_index.pop(f, None)
             self.file_cpgs.pop(f, None)
             self._file_sources.pop(f, None)
+        for rf in [rf for rf in self.resource_index if rf not in current_resource_blobs]:
+            self.resource_index.pop(rf, None)
 
         # Save snapshot when newly scanned
         if cached_snapshot is None:
-            self.store.put_commit_snapshot(commit_sha, current_tree_blobs)
+            self.store.put_commit_snapshot(
+                commit_sha,
+                current_tree_blobs,
+                resource_blobs=current_resource_blobs,
+            )
 
-        # Rebuild dependency relations
-        self._build_dependencies()
+        if rebuild_deps:
+            self._build_dependencies(persist_edges=persist_edges, expected_commit_oid=commit_sha)
 
         return {
             "parsed_files": parsed_files,
@@ -1103,12 +1464,20 @@ class CodeGraph:
             "total_files": len(current_repo_files),
         }
 
-    def sync_working_tree(self) -> dict[str, int]:
-        """Synchronize CAS-backed git baseline and overlay uncommitted working-tree Python edits."""
-        import subprocess
-        import sys
+    def sync_git(self, commit_sha: str | None = None) -> dict[str, int]:
+        """Incrementally synchronize AST and CPG graph with Git repository tree.
 
-        base_stats = self.sync_git()
+        Uses git ls-tree to retrieve exact Git Blob OIDs.
+        Unchanged blobs hit the CAS cache (0 AST parsing overhead).
+        Only modified or new blobs trigger AST/CFG/DFG extraction.
+        """
+        return self._sync_git_baseline(commit_sha=commit_sha, rebuild_deps=True, persist_edges=True)
+
+    def sync_working_tree(self) -> dict[str, int]:
+        """Synchronize CAS-backed git baseline and overlay uncommitted working-tree edits."""
+        import subprocess
+
+        base_stats = self._sync_git_baseline(rebuild_deps=False, persist_edges=False)
         if not (self.repo_root / ".git").exists():
             return base_stats
 
@@ -1143,30 +1512,48 @@ class CodeGraph:
                 idx += 1
                 dirty_paths.append(old_raw)
 
+        all_repo_paths = set(self.file_index.keys()) | set(self.resource_index.keys()) | set(dirty_paths)
         overlay_updated = 0
         for rel_path in dirty_paths:
-            if not rel_path.endswith(".py"):
-                continue
-            if self._should_ignore_rel_path(rel_path):
-                continue
-            disk_path = self.repo_root / rel_path
-            if not disk_path.is_file():
-                self.file_index.pop(rel_path, None)
-                self.file_cpgs.pop(rel_path, None)
-                self._file_sources.pop(rel_path, None)
+            if rel_path.endswith(".py"):
+                if self._should_ignore_rel_path(rel_path):
+                    continue
+                disk_path = self.repo_root / rel_path
+                if not disk_path.is_file():
+                    self.file_index.pop(rel_path, None)
+                    self.file_cpgs.pop(rel_path, None)
+                    self._file_sources.pop(rel_path, None)
+                    overlay_updated += 1
+                    continue
+                try:
+                    code = disk_path.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                oid = compute_git_blob_oid(code)
+                info, cpg = self.scan_file_cpg(rel_path, code=code, blob_oid=oid)
+                self.file_index[rel_path] = info
+                self.file_cpgs[rel_path] = cpg
                 overlay_updated += 1
-                continue
-            try:
-                code = disk_path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                continue
-            oid = compute_git_blob_oid(code)
-            info, cpg = self.scan_file_cpg(rel_path, code=code, blob_oid=oid)
-            self.file_index[rel_path] = info
-            self.file_cpgs[rel_path] = cpg
-            overlay_updated += 1
+            elif is_scannable_resource(rel_path) and not self._is_resource_ignored(rel_path):
+                disk_path = self.repo_root / rel_path
+                if not disk_path.is_file():
+                    self.resource_index.pop(rel_path, None)
+                    self._resource_blobs.pop(rel_path, None)
+                    overlay_updated += 1
+                    continue
+                try:
+                    content = disk_path.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                res_scan = scan_resource_file(rel_path, content, all_repo_paths)
+                if res_scan is not None:
+                    self.resource_index[rel_path] = res_scan
+                    self._resource_blobs[rel_path] = compute_git_blob_oid(content)
+                    overlay_updated += 1
 
         self._snapshot_mode = "working_tree"
+        if overlay_updated > 0 and self.store is not None:
+            self.store.set_last_edges_commit(None)
         self._build_dependencies()
         return {
             **base_stats,
@@ -1266,37 +1653,132 @@ class CodeGraph:
                 if member_qual:
                     matched_symbols.add(member_qual)
 
-    def analyze_impact(self, target_paths_or_symbols: list[str]) -> ImpactReport:
-        """Compute the blast radius / impacted files and tests for modified paths/symbols."""
-        if not self.file_index:
+    def resolve_changed_symbols_from_diff(
+        self,
+        target_paths: list[str] | None = None,
+        *,
+        base_ref: str = "HEAD",
+    ) -> dict[str, list[tuple[int, int]]]:
+        """Parse `git diff -U0` hunk line ranges per modified Python file."""
+        import subprocess
+
+        if not (self.repo_root / ".git").exists():
+            return {}
+        run_kwargs: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        )
+        try:
+            if target_paths:
+                res = subprocess.run(
+                    ["git", "diff", "-U0", base_ref, "--", *target_paths],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    check=True,
+                    **run_kwargs,
+                )
+            else:
+                res = subprocess.run(
+                    ["git", "diff", "-U0", base_ref],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    check=True,
+                    **run_kwargs,
+                )
+            diff_text = res.stdout.decode("utf-8", errors="replace")
+        except Exception:
+            return {}
+
+        hunks: dict[str, list[tuple[int, int]]] = {}
+        cur_file: str | None = None
+        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+        for line in diff_text.splitlines():
+            if line.startswith("+++ "):
+                raw_path = line[4:].strip()
+                if raw_path == "/dev/null":
+                    cur_file = None
+                else:
+                    cur_file = raw_path[2:] if raw_path.startswith("b/") else raw_path
+                    cur_file = cur_file.replace("\\", "/")
+            elif cur_file and line.startswith("@@ "):
+                m = hunk_re.match(line)
+                if m:
+                    start = int(m.group(1))
+                    count = int(m.group(2)) if m.group(2) is not None else 1
+                    end = start + max(0, count - 1)
+                    hunks.setdefault(cur_file, []).append((start, end))
+        return hunks
+
+    @staticmethod
+    def _is_test_rel_path(rel_path: str) -> bool:
+        fname = Path(rel_path).name
+        return (
+            rel_path.startswith("tests/")
+            or "/tests/" in rel_path
+            or fname.startswith("test_")
+            or fname.endswith("_test.py")
+        )
+
+    def _narrow_file_symbols_by_lines(
+        self,
+        rel_path: str,
+        line_ranges: list[tuple[int, int]],
+    ) -> list[str]:
+        """Map changed line ranges in rel_path to innermost enclosing SymbolDef names."""
+        info = self.file_index.get(rel_path)
+        if not info or not line_ranges:
+            return []
+
+        hit_syms: list[tuple[str, SymbolDef]] = []
+        for sym_name, sym_def in info.definitions.items():
+            if any(sym_def.line_start <= end and sym_def.line_end >= start for start, end in line_ranges):
+                hit_syms.append((sym_name, sym_def))
+        if not hit_syms:
+            return []
+
+        # Prefer methods/functions over enclosing classes when hunks touch specific methods
+        non_class_hits = [(n, d) for n, d in hit_syms if d.kind != SymbolKind.CLASS]
+        selected = non_class_hits if non_class_hits else hit_syms
+        return [name for name, _ in selected]
+
+    def analyze_impact(
+        self,
+        target_paths_or_symbols: list[str],
+        *,
+        changed_lines: dict[str, list[tuple[int, int]]] | None = None,
+        auto_narrow_from_git: bool = False,
+    ) -> ImpactReport:
+        """Compute the blast radius / impacted files, callers, tests, docs, and resources."""
+        if not self.file_index and not self.resource_index:
             if self.store is not None:
-                # First visit goes through sync_git (CAS-backed incremental sync);
-                # it internally falls back to index_repo for non-git repos or
-                # when git is unavailable.
                 self.sync_git()
             else:
                 self.index_repo()
 
         matched_files: set[str] = set()
         explicit_files: set[str] = set()
+        matched_resources: set[str] = set()
         matched_symbols: set[str] = set()
         ambiguous_symbols: dict[str, list[str]] = {}
 
         for item in target_paths_or_symbols:
             clean = item.strip().replace("\\", "/")
-            # Check if file path
             if clean in self.file_index:
                 matched_files.add(clean)
                 explicit_files.add(clean)
+            elif clean in self.resource_index:
+                matched_resources.add(clean)
             elif (self.repo_root / clean).resolve() in [self.repo_root / f for f in self.file_index]:
                 matched_files.add(clean)
                 explicit_files.add(clean)
             else:
-                # Try prefix/substring match on file
                 matching_files = [f for f in self.file_index if f == clean or f.endswith(f"/{clean}")]
                 if matching_files:
                     matched_files.update(matching_files)
                     explicit_files.update(matching_files)
+                elif any(r == clean or r.endswith(f"/{clean}") for r in self.resource_index):
+                    matched_resources.update(
+                        r for r in self.resource_index if r == clean or r.endswith(f"/{clean}")
+                    )
                 elif clean in self._qualified_aliases:
                     qual_sym = self._qualified_aliases[clean]
                     matched_symbols.add(qual_sym)
@@ -1314,6 +1796,25 @@ class CodeGraph:
                             matched_symbols.add(qual_sym)
                             self._expand_class_methods(f_rel, qual_sym, matched_symbols)
 
+        # Diff hunk / line-range symbol narrowing for hub modules
+        effective_ranges: dict[str, list[tuple[int, int]]] = dict(changed_lines or {})
+        if auto_narrow_from_git and explicit_files:
+            git_ranges = self.resolve_changed_symbols_from_diff(sorted(explicit_files))
+            for fp, ranges in git_ranges.items():
+                effective_ranges.setdefault(fp, ranges)
+
+        narrowed_files: set[str] = set()
+        for f in explicit_files:
+            if f in effective_ranges and effective_ranges[f]:
+                narrow_syms = self._narrow_file_symbols_by_lines(f, effective_ranges[f])
+                if narrow_syms:
+                    narrowed_files.add(f)
+                    for sym_name in narrow_syms:
+                        qual_sym = self._file_def_to_qual.get((f, sym_name))
+                        if qual_sym:
+                            matched_symbols.add(qual_sym)
+                            self._expand_class_methods(f, qual_sym, matched_symbols)
+
         # Find impacted files via imports (1-hop and 2-hop)
         impacted_files: set[str] = set(matched_files)
         direct_dependents: set[str] = set()
@@ -1323,7 +1824,6 @@ class CodeGraph:
             direct_dependents.update(deps)
             impacted_files.update(deps)
 
-        # 2-hop dependents
         for d in direct_dependents:
             impacted_files.update(self.reverse_file_deps.get(d, set()))
 
@@ -1337,9 +1837,9 @@ class CodeGraph:
                 if c_file:
                     impacted_files.add(c_file)
 
-        # Also find all symbols defined in explicitly queried files (avoid expanding sibling
-        # symbols when caller queried only specific symbol names).
-        for f in explicit_files:
+        # Expand all symbols ONLY for explicit files that were NOT narrowed by line ranges
+        un_narrowed_explicit = explicit_files - narrowed_files
+        for f in un_narrowed_explicit:
             info = self.file_index.get(f)
             if info:
                 for sym_name in info.definitions:
@@ -1364,8 +1864,7 @@ class CodeGraph:
         test_files: list[str] = []
 
         for f in sorted(impacted_files):
-            fname = Path(f).name
-            if f.startswith("tests/") or "/tests/" in f or fname.startswith("test_") or fname.endswith("_test.py"):
+            if self._is_test_rel_path(f):
                 test_files.append(f)
             else:
                 production_files.append(f)
@@ -1373,12 +1872,18 @@ class CodeGraph:
         # Suggested allowed_paths (N7 compatibility): targets + all 1-hop & 2-hop impacted files + tests
         suggested_allowed = sorted(list(matched_files | set(production_files) | set(test_files)))
 
-        # Focused allowed_paths: precision-narrowed scope excluding unrelated 2-hop fanout and
-        # unrelated sibling callers on symbol-only queries.
+        # Focused allowed_paths: exclude unrelated 2-hop fanout and (when narrowed) import-only modules
         focused_candidates = set(matched_files) | caller_files
-        if explicit_files:
-            focused_candidates |= (direct_dependents & set(impacted_files))
+        if un_narrowed_explicit:
+            un_narrowed_deps = {
+                dep
+                for uf in un_narrowed_explicit
+                for dep in self.reverse_file_deps.get(uf, set())
+            }
+            focused_candidates |= (un_narrowed_deps & set(impacted_files))
         focused_allowed = sorted(focused_candidates)
+        focused_production = [f for f in focused_allowed if not self._is_test_rel_path(f)]
+        focused_tests = [f for f in focused_allowed if self._is_test_rel_path(f)]
 
         # Upstream dependencies: repo-internal modules imported by matched_files (read-only contract context)
         upstream_dependencies = sorted(
@@ -1393,7 +1898,7 @@ class CodeGraph:
 
         # Surface active OKF / repo documentation impacted by matched files or 1-hop dependents
         self.index_docs()
-        doc_scope_files = matched_files | direct_dependents | caller_files
+        doc_scope_files = matched_files | direct_dependents | caller_files | matched_resources
         impacted_docs = sorted(
             {
                 doc_path
@@ -1401,6 +1906,20 @@ class CodeGraph:
                 for doc_path in self.reverse_doc_deps.get(f, set())
             }
         )
+
+        # Transitive non-Python resource dependents (JSON/TOML/YAML/HTML/JS/TS)
+        resource_queue: list[str] = sorted(matched_files | caller_files | matched_resources)
+        visited_resources: set[str] = set(resource_queue)
+        impacted_resources_set: set[str] = set()
+        while resource_queue:
+            cur_node = resource_queue.pop(0)
+            for res_dep in sorted(self.reverse_resource_deps.get(cur_node, set())):
+                if res_dep not in matched_resources:
+                    impacted_resources_set.add(res_dep)
+                if res_dep not in visited_resources:
+                    visited_resources.add(res_dep)
+                    resource_queue.append(res_dep)
+        impacted_resources = sorted(impacted_resources_set)
 
         summary = (
             f"目标路径包含 {len(matched_files)} 个核心文件与 {len(matched_symbols)} 个符号；"
@@ -1414,9 +1933,12 @@ class CodeGraph:
             impacted_test_files=test_files,
             suggested_allowed_paths=suggested_allowed,
             focused_allowed_paths=focused_allowed,
+            focused_production_paths=focused_production,
+            focused_test_paths=focused_tests,
             upstream_dependencies=upstream_dependencies,
             impacted_callers=sorted(list(impacted_callers)),
             impacted_docs=impacted_docs,
+            impacted_resources=impacted_resources,
             summary=summary,
             ambiguous_symbols=ambiguous_symbols,
         )

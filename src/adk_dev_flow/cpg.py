@@ -70,26 +70,102 @@ class CpgEdge:
         return cls(**d)
 
 
-@dataclass
 class FileCpg:
-    file_path: str
-    blob_oid: str
-    content_hash: str
-    ast_info: Any  # FileAstInfo
-    cfg_nodes: list[CfgNode] = field(default_factory=list)
-    cfg_edges: list[CfgEdge] = field(default_factory=list)
-    dfg_edges: list[DfgEdge] = field(default_factory=list)
+    """Per-file AST, CFG, and DFG container with optional lazy CFG/DFG hydration."""
 
-    def to_dict(self) -> dict[str, Any]:
+    def __init__(
+        self,
+        file_path: str,
+        blob_oid: str,
+        content_hash: str,
+        ast_info: Any,
+        cfg_nodes: list[CfgNode] | None = None,
+        cfg_edges: list[CfgEdge] | None = None,
+        dfg_edges: list[DfgEdge] | None = None,
+        *,
+        _flow_loader: Any = None,
+    ) -> None:
+        self.file_path = file_path
+        self.blob_oid = blob_oid
+        self.content_hash = content_hash
+        self.ast_info = ast_info
+        self._flow_loader = _flow_loader
+        if _flow_loader is not None and cfg_nodes is None and cfg_edges is None and dfg_edges is None:
+            self._flow_loaded = False
+            self._cfg_nodes: list[CfgNode] = []
+            self._cfg_edges: list[CfgEdge] = []
+            self._dfg_edges: list[DfgEdge] = []
+        else:
+            self._flow_loaded = True
+            self._cfg_nodes = list(cfg_nodes) if cfg_nodes is not None else []
+            self._cfg_edges = list(cfg_edges) if cfg_edges is not None else []
+            self._dfg_edges = list(dfg_edges) if dfg_edges is not None else []
+
+    def _ensure_flow_loaded(self) -> None:
+        if not self._flow_loaded and self._flow_loader is not None:
+            loader = self._flow_loader
+            self._flow_loader = None
+            self._flow_loaded = True
+            loaded = loader()
+            if loaded is not None:
+                nodes, edges, dfg = loaded
+                self._cfg_nodes = nodes
+                self._cfg_edges = edges
+                self._dfg_edges = dfg
+
+    @property
+    def cfg_nodes(self) -> list[CfgNode]:
+        self._ensure_flow_loaded()
+        return self._cfg_nodes
+
+    @cfg_nodes.setter
+    def cfg_nodes(self, value: list[CfgNode]) -> None:
+        self._flow_loaded = True
+        self._flow_loader = None
+        self._cfg_nodes = value
+
+    @property
+    def cfg_edges(self) -> list[CfgEdge]:
+        self._ensure_flow_loaded()
+        return self._cfg_edges
+
+    @cfg_edges.setter
+    def cfg_edges(self, value: list[CfgEdge]) -> None:
+        self._flow_loaded = True
+        self._flow_loader = None
+        self._cfg_edges = value
+
+    @property
+    def dfg_edges(self) -> list[DfgEdge]:
+        self._ensure_flow_loaded()
+        return self._dfg_edges
+
+    @dfg_edges.setter
+    def dfg_edges(self, value: list[DfgEdge]) -> None:
+        self._flow_loaded = True
+        self._flow_loader = None
+        self._dfg_edges = value
+
+    def to_ast_dict(self) -> dict[str, Any]:
         ast_dict = self.ast_info.to_dict() if hasattr(self.ast_info, "to_dict") else self.ast_info
         return {
             "file_path": self.file_path,
             "blob_oid": self.blob_oid,
             "content_hash": self.content_hash,
             "ast_info": ast_dict,
+        }
+
+    def to_flow_dict(self) -> dict[str, Any]:
+        return {
             "cfg_nodes": [n.to_dict() for n in self.cfg_nodes],
             "cfg_edges": [e.to_dict() for e in self.cfg_edges],
             "dfg_edges": [d.to_dict() for d in self.dfg_edges],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.to_ast_dict(),
+            **self.to_flow_dict(),
         }
 
     @classmethod
@@ -124,15 +200,37 @@ def compute_content_hash(data: bytes | str) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def _get_call_name(node: ast.AST) -> str | None:
-    """Extract symbol name from an ast.Call node."""
+_LITERAL_RECEIVER_TYPES: dict[type, str] = {
+    str: "str",
+    bytes: "bytes",
+}
+
+
+def _get_call_name(node: ast.AST, *, preserve_dynamic_receiver: bool = False) -> str | None:
+    """Extract symbol name from an ast.Call target expression."""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
-        parent = _get_call_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
+        parent = _get_call_name(node.value, preserve_dynamic_receiver=preserve_dynamic_receiver)
+        if parent:
+            return f"{parent}.{node.attr}"
+        if preserve_dynamic_receiver:
+            if isinstance(node.value, ast.Constant):
+                lit_cls = _LITERAL_RECEIVER_TYPES.get(type(node.value.value))
+                if lit_cls:
+                    return f"{lit_cls}.{node.attr}"
+            elif isinstance(node.value, (ast.List, ast.ListComp)):
+                return f"list.{node.attr}"
+            elif isinstance(node.value, (ast.Dict, ast.DictComp)):
+                return f"dict.{node.attr}"
+            elif isinstance(node.value, (ast.Set, ast.SetComp)):
+                return f"set.{node.attr}"
+            elif isinstance(node.value, ast.Tuple):
+                return f"tuple.{node.attr}"
+            return f"<expr>.{node.attr}"
+        return node.attr
     if isinstance(node, ast.Subscript):
-        parent = _get_call_name(node.value)
+        parent = _get_call_name(node.value, preserve_dynamic_receiver=preserve_dynamic_receiver)
         if parent and isinstance(node.slice, ast.Constant):
             return f"{parent}[{node.slice.value!r}]"
         return parent
@@ -577,11 +675,11 @@ class CpgBuilder:
 
 
 class CpgStore:
-    """SQLite-based Content-Addressable Storage (CAS) for AST, CFG, and DFG code properties."""
+    """SQLite-based Content-Addressable Storage (CAS) for AST, CFG, DFG, and resource metadata."""
 
     # Bump this when the cached serialization format changes. A store opened
     # with a different recorded version is fully rebuilt (no row-level migration).
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).resolve()
@@ -622,6 +720,7 @@ class CpgStore:
                 conn.executescript(
                     """
                     DROP TABLE IF EXISTS cpg_blob_cache;
+                    DROP TABLE IF EXISTS cpg_resource_cache;
                     DROP TABLE IF EXISTS cpg_edges;
                     DROP TABLE IF EXISTS cpg_commit_snapshots;
                     DROP TABLE IF EXISTS cpg_store_meta;
@@ -639,6 +738,14 @@ class CpgStore:
                     file_path       TEXT NOT NULL,
                     content_hash    TEXT NOT NULL,
                     cpg_json_zlib   BLOB NOT NULL,
+                    ast_json_zlib   BLOB,
+                    updated_at      INTEGER DEFAULT (strftime('%s', 'now'))
+                );
+
+                CREATE TABLE IF NOT EXISTS cpg_resource_cache (
+                    blob_oid        TEXT PRIMARY KEY,
+                    file_path       TEXT NOT NULL,
+                    scan_json_zlib  BLOB NOT NULL,
                     updated_at      INTEGER DEFAULT (strftime('%s', 'now'))
                 );
 
@@ -651,9 +758,10 @@ class CpgStore:
                 );
 
                 CREATE TABLE IF NOT EXISTS cpg_commit_snapshots (
-                    commit_oid       TEXT PRIMARY KEY,
-                    file_blobs_json  TEXT NOT NULL,
-                    indexed_at       INTEGER DEFAULT (strftime('%s', 'now'))
+                    commit_oid          TEXT PRIMARY KEY,
+                    file_blobs_json     TEXT NOT NULL,
+                    resource_blobs_json TEXT DEFAULT '{}',
+                    indexed_at          INTEGER DEFAULT (strftime('%s', 'now'))
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_cpg_edges_source ON cpg_edges (source_symbol);
@@ -666,7 +774,8 @@ class CpgStore:
                 (str(self.SCHEMA_VERSION),),
             )
 
-    def get_blob_cpg(self, blob_oid: str, ast_info_cls: Any = None) -> FileCpg | None:
+    def get_blob_flow(self, blob_oid: str) -> tuple[list[CfgNode], list[CfgEdge], list[DfgEdge]] | None:
+        """Load and decompress intra-procedural CFG/DFG flow data for a cached blob."""
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute("SELECT cpg_json_zlib FROM cpg_blob_cache WHERE blob_oid = ?", (blob_oid,))
@@ -674,7 +783,64 @@ class CpgStore:
         if not row:
             return None
         try:
-            decompressed = zlib.decompress(row[0]).decode("utf-8")
+            data = json.loads(zlib.decompress(row[0]).decode("utf-8"))
+            return (
+                [CfgNode.from_dict(n) for n in data.get("cfg_nodes", [])],
+                [CfgEdge.from_dict(e) for e in data.get("cfg_edges", [])],
+                [DfgEdge.from_dict(e) for e in data.get("dfg_edges", [])],
+            )
+        except Exception:
+            return None
+
+    def get_blob_cpg(
+        self,
+        blob_oid: str,
+        ast_info_cls: Any = None,
+        *,
+        lazy_flow: bool = True,
+    ) -> FileCpg | None:
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT ast_json_zlib, cpg_json_zlib FROM cpg_blob_cache WHERE blob_oid = ?",
+            (blob_oid,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        ast_zlib, flow_zlib = row[0], row[1]
+        if ast_zlib is not None:
+            try:
+                ast_data = json.loads(zlib.decompress(ast_zlib).decode("utf-8"))
+                ast_raw = ast_data.get("ast_info", {})
+                if ast_info_cls and hasattr(ast_info_cls, "from_dict") and isinstance(ast_raw, dict):
+                    ast_info = ast_info_cls.from_dict(ast_raw)
+                else:
+                    ast_info = ast_raw
+                if lazy_flow:
+                    return FileCpg(
+                        file_path=ast_data["file_path"],
+                        blob_oid=ast_data["blob_oid"],
+                        content_hash=ast_data["content_hash"],
+                        ast_info=ast_info,
+                        _flow_loader=lambda oid=blob_oid: self.get_blob_flow(oid),
+                    )
+                flow_loaded = self.get_blob_flow(blob_oid)
+                nodes, edges, dfg = flow_loaded if flow_loaded is not None else ([], [], [])
+                return FileCpg(
+                    file_path=ast_data["file_path"],
+                    blob_oid=ast_data["blob_oid"],
+                    content_hash=ast_data["content_hash"],
+                    ast_info=ast_info,
+                    cfg_nodes=nodes,
+                    cfg_edges=edges,
+                    dfg_edges=dfg,
+                )
+            except Exception:
+                return None
+
+        try:
+            decompressed = zlib.decompress(flow_zlib).decode("utf-8")
             data = json.loads(decompressed)
             return FileCpg.from_dict(data, ast_info_cls=ast_info_cls)
         except Exception:
@@ -682,15 +848,62 @@ class CpgStore:
 
     def put_blob_cpg(self, blob_oid: str, file_path: str, cpg: FileCpg) -> None:
         conn = self._get_conn()
-        serialized = json.dumps(cpg.to_dict()).encode("utf-8")
-        compressed = zlib.compress(serialized)
+        ast_compressed = zlib.compress(json.dumps(cpg.to_ast_dict()).encode("utf-8"))
+        flow_compressed = zlib.compress(json.dumps(cpg.to_flow_dict()).encode("utf-8"))
         with conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO cpg_blob_cache (blob_oid, file_path, content_hash, cpg_json_zlib, updated_at)
-                VALUES (?, ?, ?, ?, strftime('%s', 'now'))
+                INSERT OR REPLACE INTO cpg_blob_cache
+                    (blob_oid, file_path, content_hash, cpg_json_zlib, ast_json_zlib, updated_at)
+                VALUES (?, ?, ?, ?, ?, strftime('%s', 'now'))
                 """,
-                (blob_oid, file_path, cpg.content_hash, compressed),
+                (blob_oid, file_path, cpg.content_hash, flow_compressed, ast_compressed),
+            )
+
+    def get_resource_scan(self, blob_oid: str) -> dict[str, Any] | None:
+        """Retrieve cached non-Python resource scan dictionary by Git Blob OID."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT scan_json_zlib FROM cpg_resource_cache WHERE blob_oid = ?",
+            (blob_oid,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(zlib.decompress(row[0]).decode("utf-8"))
+        except Exception:
+            return None
+
+    def put_resource_scan(self, blob_oid: str, file_path: str, scan_dict: dict[str, Any]) -> None:
+        """Store compressed non-Python resource scan payload in CAS."""
+        conn = self._get_conn()
+        compressed = zlib.compress(json.dumps(scan_dict).encode("utf-8"))
+        with conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cpg_resource_cache (blob_oid, file_path, scan_json_zlib, updated_at)
+                VALUES (?, ?, ?, strftime('%s', 'now'))
+                """,
+                (blob_oid, file_path, compressed),
+            )
+
+    def get_last_edges_commit(self) -> str | None:
+        """Return the commit OID whose edges currently reside cleanly in cpg_edges, if any."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT value FROM cpg_store_meta WHERE key = 'last_edges_commit_oid'"
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        return row[0]
+
+    def set_last_edges_commit(self, commit_oid: str | None) -> None:
+        """Record or clear the commit OID associated with persisted cpg_edges."""
+        conn = self._get_conn()
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO cpg_store_meta (key, value) VALUES ('last_edges_commit_oid', ?)",
+                (commit_oid or "",),
             )
 
     def put_edges(self, edges: list[CpgEdge]) -> None:
@@ -771,15 +984,35 @@ class CpgStore:
         except Exception:
             return None
 
-    def put_commit_snapshot(self, commit_oid: str, file_blobs: dict[str, str]) -> None:
+    def get_commit_resource_snapshot(self, commit_oid: str) -> dict[str, str] | None:
+        """Retrieve cached non-Python resource path -> blob_oid map for commit_oid."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT resource_blobs_json FROM cpg_commit_snapshots WHERE commit_oid = ?",
+            (commit_oid,),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return None
+
+    def put_commit_snapshot(
+        self,
+        commit_oid: str,
+        file_blobs: dict[str, str],
+        resource_blobs: dict[str, str] | None = None,
+    ) -> None:
         conn = self._get_conn()
         with conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO cpg_commit_snapshots (commit_oid, file_blobs_json, indexed_at)
-                VALUES (?, ?, strftime('%s', 'now'))
+                INSERT OR REPLACE INTO cpg_commit_snapshots
+                    (commit_oid, file_blobs_json, resource_blobs_json, indexed_at)
+                VALUES (?, ?, ?, strftime('%s', 'now'))
                 """,
-                (commit_oid, json.dumps(file_blobs)),
+                (commit_oid, json.dumps(file_blobs), json.dumps(resource_blobs or {})),
             )
 
     def close(self) -> None:
