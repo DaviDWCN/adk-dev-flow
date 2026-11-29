@@ -104,6 +104,8 @@ class FileAstInfo:
     syntax_valid: bool = True
     syntax_error: str | None = None
     mtime: float = 0.0
+    endpoints: list[str] = field(default_factory=list)
+    external_types: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +116,8 @@ class FileAstInfo:
             "syntax_valid": self.syntax_valid,
             "syntax_error": self.syntax_error,
             "mtime": self.mtime,
+            "endpoints": list(self.endpoints),
+            "external_types": list(self.external_types),
         }
 
     @classmethod
@@ -127,6 +131,8 @@ class FileAstInfo:
             syntax_valid=d.get("syntax_valid", True),
             syntax_error=d.get("syntax_error"),
             mtime=d.get("mtime", 0.0),
+            endpoints=list(d.get("endpoints", [])),
+            external_types=list(d.get("external_types", [])),
         )
 
 
@@ -237,6 +243,8 @@ class SymbolVisitor(ast.NodeVisitor):
         self._import_aliases: dict[str, str] = {}
         self._func_return_types: dict[str, str] = {}
         self._class_attr_types: dict[str, dict[str, str]] = {}
+        self.endpoints: set[str] = set()
+        self.external_types: set[str] = set()
 
     def _resolve_alias_type(self, type_name: str | None) -> str | None:
         if not type_name:
@@ -250,9 +258,20 @@ class SymbolVisitor(ast.NodeVisitor):
                 self._import_aliases[alias.asname] = alias.name
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod_root = (node.module or "").split(".", 1)[0]
+        is_stdlib = bool(mod_root and mod_root in sys.stdlib_module_names and not getattr(node, "level", 0))
         for alias in node.names:
-            if alias.asname and alias.name != "*":
-                self._import_aliases[alias.asname] = alias.name
+            if alias.name != "*":
+                if is_stdlib and alias.name and alias.name[0].isupper():
+                    self.external_types.add(alias.asname or alias.name)
+                if alias.asname:
+                    self._import_aliases[alias.asname] = alias.name
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and node.value.startswith("/api/"):
+            ep = node.value.split("?", 1)[0].rstrip("/")
+            if ep:
+                self.endpoints.add(ep)
 
     def _lookup_var_type(self, name: str) -> str | None:
         for scope in reversed(self._var_types_stack):
@@ -286,6 +305,13 @@ class SymbolVisitor(ast.NodeVisitor):
         if isinstance(expr, ast.Call):
             ctor_type = _infer_expr_type_name(expr)
             if ctor_type:
+                if (
+                    isinstance(expr.func, ast.Attribute)
+                    and isinstance(expr.func.value, ast.Name)
+                ):
+                    mod_ref = self._import_aliases.get(expr.func.value.id, expr.func.value.id)
+                    if mod_ref.split(".", 1)[0] in sys.stdlib_module_names:
+                        self.external_types.add(ctor_type)
                 return self._resolve_alias_type(ctor_type)
             if isinstance(expr.func, ast.Name):
                 return self._func_return_types.get(expr.func.id)
@@ -791,6 +817,8 @@ class CodeGraph:
             definitions=visitor.definitions,
             syntax_valid=True,
             mtime=mtime,
+            endpoints=sorted(visitor.endpoints),
+            external_types=sorted(visitor.external_types),
         )
 
         # 3. Build CFG and DFG
@@ -925,6 +953,7 @@ class CodeGraph:
         external_import_leaves: set[str],
         class_bases: dict[str, list[str]],
         repo_symbol_names: dict[str, list[str]],
+        external_types: set[str] | None = None,
     ) -> bool:
         """Return True when called unambiguously targets a builtin, stdlib, or external package API."""
         if called.startswith("<expr>."):
@@ -937,6 +966,8 @@ class CodeGraph:
             if head in CodeGraph._BUILTIN_NAMES and not tail:
                 return True
             if head in sys.stdlib_module_names:
+                return True
+            if external_types and head in external_types and head not in repo_symbol_names:
                 return True
             if head in external_import_roots or head in external_import_leaves:
                 # Guard against shadowing if head is also defined as a repo class
@@ -1144,12 +1175,23 @@ class CodeGraph:
                         external_import_leaves,
                         class_bases_by_leaf,
                         self.symbol_to_files,
+                        set(info.external_types),
                     ):
                         self.external_calls.setdefault(caller_qual, set()).add(called)
                     else:
                         self.unresolved_calls.setdefault(caller_qual, set()).add(called)
 
-        # Resolve non-Python resource edges (TOML/JSON/YAML/HTML/JS/TS -> repo files/symbols)
+        # Build endpoint-to-production-Python-file map (e.g., '/api/status' -> dashboard.py)
+        endpoint_to_py_files: dict[str, set[str]] = {}
+        for rel, info in self.file_index.items():
+            if self._is_test_rel_path(rel):
+                continue
+            for ep in info.endpoints:
+                ep_norm = ep.split("?", 1)[0].rstrip("/")
+                if ep_norm:
+                    endpoint_to_py_files.setdefault(ep_norm, set()).add(rel)
+
+        # Resolve non-Python resource edges (TOML/JSON/YAML/HTML/JS/TS -> repo files/symbols/endpoints)
         for res_path, res_scan in sorted(self.resource_index.items()):
             for ref_p in res_scan.referenced_paths:
                 if ref_p != res_path:
@@ -1164,6 +1206,11 @@ class CodeGraph:
                     target_py = module_to_file.get(mod_part)
                 if target_py and target_py != res_path:
                     self.reverse_resource_deps.setdefault(target_py, set()).add(res_path)
+            for ep in res_scan.exposed_endpoints:
+                ep_norm = ep.split("?", 1)[0].rstrip("/")
+                for py_handler in endpoint_to_py_files.get(ep_norm, ()):
+                    if py_handler != res_path:
+                        self.reverse_resource_deps.setdefault(py_handler, set()).add(res_path)
 
         # Persist resolved IMPORT / CALL edges to CAS CpgStore when active
         if self.store is not None and persist_edges and self.file_cpgs:
@@ -2142,7 +2189,12 @@ class CodeGraph:
                     self.reverse_doc_deps.setdefault(code_f, set()).add(rel_doc)
         return self.doc_to_code_files
 
-    def get_test_generation_context(self, target_paths_or_symbols: list[str]) -> dict[str, Any]:
+    def get_test_generation_context(
+        self,
+        target_paths_or_symbols: list[str],
+        *,
+        auto_narrow_from_git: bool = False,
+    ) -> dict[str, Any]:
         """Generate structured context specifically tailored for Test Agents.
 
         Provides:
@@ -2151,7 +2203,10 @@ class CodeGraph:
         3. 'impacted_caller_skeletons': Signatures of callers that invoke symbols in target files.
         4. 'impacted_tests_info': Existing test functions within the impacted test files.
         """
-        report = self.analyze_impact(target_paths_or_symbols)
+        report = self.analyze_impact(
+            target_paths_or_symbols,
+            auto_narrow_from_git=auto_narrow_from_git,
+        )
 
         target_skeletons: dict[str, str] = {}
         for f in report.target_paths:

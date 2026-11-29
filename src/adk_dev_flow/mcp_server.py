@@ -813,6 +813,7 @@ class FlowService:
         include_skeletons: bool = False,
         run_id: str | None = None,
         include_working_tree: bool = False,
+        auto_narrow_from_git: bool = False,
     ) -> dict[str, Any]:
         root, store, _ = self._resolve_context(run_id=run_id)
         from adk_dev_flow.ast_graph import CodeGraph
@@ -821,9 +822,15 @@ class FlowService:
             if include_working_tree:
                 cg.sync_working_tree()
             if include_skeletons:
-                result = cg.get_test_generation_context(target_paths)
+                result = cg.get_test_generation_context(
+                    target_paths,
+                    auto_narrow_from_git=auto_narrow_from_git,
+                )
             else:
-                report = cg.analyze_impact(target_paths)
+                report = cg.analyze_impact(
+                    target_paths,
+                    auto_narrow_from_git=auto_narrow_from_git,
+                )
                 result = report.to_dict()
 
         if run_id:
@@ -1692,14 +1699,16 @@ def create_mcp_server(
         include_skeletons: bool = False,
         run_id: str | None = None,
         include_working_tree: bool = False,
+        auto_narrow_from_git: bool = False,
     ) -> dict[str, Any]:
-        """使用 AST 代码图谱静态分析目标代码的影响面（爆炸半径），推导关联生产代码、调用方与受影响测试用例，可包含测试骨架上下文与工作区未提交叠加分析。"""
+        """使用 AST 代码图谱静态分析目标代码的影响面（爆炸半径），推导关联生产代码、调用方与受影响测试用例，可包含测试骨架上下文、工作区未提交叠加分析与 Diff Hunk 窄化。"""
         return await asyncio.to_thread(
             service.flow_analyze_impact,
             target_paths=target_paths,
             include_skeletons=include_skeletons,
             run_id=run_id,
             include_working_tree=include_working_tree,
+            auto_narrow_from_git=auto_narrow_from_git,
         )
 
     @mcp.tool()

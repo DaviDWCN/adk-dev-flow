@@ -362,6 +362,98 @@ class TestPhase4NonPythonResourceGraph(_TempGitRepoTest):
             ts_rep = cg.analyze_impact(["mod/demo-ui/hooks/register.ts"])
             self.assertIn("mod/demo-ui/hooks/hooks.json", ts_rep.impacted_resources)
 
+    def test_exposed_endpoints_link_html_and_ts_to_python_route_handler(self) -> None:
+        (self.repo / "src" / "pkg" / "server.py").write_text(
+            "def register_routes():\n    return ['/api/jobs', '/api/jobs/run']\n",
+            encoding="utf-8",
+        )
+        (self.repo / "assets").mkdir(parents=True)
+        (self.repo / "assets" / "panel.html").write_text(
+            "<html><script>fetch('/api/jobs');</script></html>\n",
+            encoding="utf-8",
+        )
+        (self.repo / "hooks").mkdir(parents=True)
+        (self.repo / "hooks" / "bridge.ts").write_text(
+            "export const poll = () => http.fetch('/api/jobs/run');\n",
+            encoding="utf-8",
+        )
+        self._commit_all("init endpoint links")
+
+        with CodeGraph(self.repo) as cg:
+            cg.sync_git()
+            rep = cg.analyze_impact(["src/pkg/server.py"])
+            self.assertIn("assets/panel.html", rep.impacted_resources)
+            self.assertIn("hooks/bridge.ts", rep.impacted_resources)
+
+    def test_toml_readme_not_misclassified_as_python_symbol(self) -> None:
+        (self.repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (self.repo / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\nreadme = "README.md"\n',
+            encoding="utf-8",
+        )
+        self._commit_all("init toml")
+
+        with CodeGraph(self.repo) as cg:
+            cg.sync_git()
+            scan = cg.resource_index["pyproject.toml"]
+            self.assertNotIn("README.md", scan.referenced_symbols)
+
+    def test_stdlib_class_methods_classified_as_external(self) -> None:
+        (self.repo / "src" / "pkg" / "tmp_use.py").write_text(
+            "import tempfile\n\n"
+            "def clean_dir() -> None:\n"
+            "    td = tempfile.TemporaryDirectory()\n"
+            "    td.cleanup()\n",
+            encoding="utf-8",
+        )
+        self._commit_all("init tmp")
+
+        with CodeGraph(self.repo) as cg:
+            cg.sync_git()
+            unres = cg.unresolved_calls.get("pkg.tmp_use:clean_dir", set())
+            ext = cg.external_calls.get("pkg.tmp_use:clean_dir", set())
+            self.assertNotIn("TemporaryDirectory.cleanup", unres)
+            self.assertIn("TemporaryDirectory.cleanup", ext)
+
+    def test_mcp_flow_analyze_impact_supports_auto_narrow_from_git(self) -> None:
+        from adk_dev_flow.forge_client import GitLabClient
+        from adk_dev_flow.mcp_server import FlowService
+        from adk_dev_flow.state_store import StateStore
+
+        (self.repo / "src" / "pkg" / "hub.py").write_text(
+            "def fn_one(x: int) -> int:\n"
+            "    return x + 1\n\n"
+            "def fn_two(y: int) -> int:\n"
+            "    return y + 2\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "c1.py").write_text(
+            "from pkg.hub import fn_one\n\ndef run1() -> int:\n    return fn_one(1)\n",
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "pkg" / "c2.py").write_text(
+            "from pkg.hub import fn_two\n\ndef run2() -> int:\n    return fn_two(2)\n",
+            encoding="utf-8",
+        )
+        self._commit_all("init hub")
+        (self.repo / "src" / "pkg" / "hub.py").write_text(
+            "def fn_one(x: int) -> int:\n"
+            "    return x + 99\n\n"
+            "def fn_two(y: int) -> int:\n"
+            "    return y + 2\n",
+            encoding="utf-8",
+        )
+
+        store = StateStore(self.repo)
+        svc = FlowService(self.repo, store, GitLabClient())
+        res = svc.flow_analyze_impact(
+            ["src/pkg/hub.py"],
+            include_working_tree=True,
+            auto_narrow_from_git=True,
+        )
+        self.assertIn("src/pkg/c1.py", res["focused_allowed_paths"])
+        self.assertNotIn("src/pkg/c2.py", res["focused_allowed_paths"])
+
 
 if __name__ == "__main__":
     unittest.main()

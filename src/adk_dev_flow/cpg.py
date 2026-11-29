@@ -679,7 +679,7 @@ class CpgStore:
 
     # Bump this when the cached serialization format changes. A store opened
     # with a different recorded version is fully rebuilt (no row-level migration).
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).resolve()

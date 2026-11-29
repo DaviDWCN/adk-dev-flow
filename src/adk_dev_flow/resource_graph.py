@@ -125,6 +125,37 @@ def _extract_string_tokens(raw_val: str) -> list[str]:
     return tokens
 
 
+_NON_PYTHON_ASSET_SUFFIXES: tuple[str, ...] = (
+    ".md",
+    ".markdown",
+    ".txt",
+    ".rst",
+    ".json",
+    ".toml",
+    ".yml",
+    ".yaml",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".js",
+    ".mjs",
+    ".ts",
+    ".tsx",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".lock",
+    ".cfg",
+    ".ini",
+    ".sh",
+    ".bat",
+    ".ps1",
+    ".py",
+)
+
+
 def _collect_string_refs(
     raw_val: str,
     rel_path: str,
@@ -139,11 +170,14 @@ def _collect_string_refs(
         out_endpoints.add(ep)
 
     for tok in _extract_string_tokens(raw_val):
-        m_ep = _PY_ENTRYPOINT_RE.match(tok.strip())
+        clean_tok = tok.strip()
+        m_ep = _PY_ENTRYPOINT_RE.match(clean_tok)
         if m_ep:
             mod, sym = m_ep.group(1), m_ep.group(2)
-            # Filter out version strings or plain decimals like '1.2'
-            if not any(seg.isdigit() for seg in mod.split(".")):
+            # Filter out version strings or non-Python resource filenames like README.md
+            if not any(seg.isdigit() for seg in mod.split(".")) and not (
+                sym is None and mod.lower().endswith(_NON_PYTHON_ASSET_SUFFIXES)
+            ):
                 out_symbols.add(f"{mod}:{sym}" if sym else mod)
         if "/" in tok or "." in tok:
             for hit in _normalize_candidate_path(tok, rel_path, repo_files):
