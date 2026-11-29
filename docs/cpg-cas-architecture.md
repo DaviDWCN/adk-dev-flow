@@ -149,16 +149,23 @@ flowchart TD
 | CAS 存储与提交快照 | `CpgStore` 默认启用（`.adk/cache/cpg_cache.db`，`SCHEMA_VERSION = 6`，AST/Flow 分列 + `cpg_resource_cache`） | `CodeGraph.sync_git`（命中 `get_commit_snapshot` 跳过 `git ls-tree`，命中 `last_edges_commit_oid` 跳过重复写边） |
 | 跨文件边表（`cpg_edges`） | `_build_dependencies()` 通过 `CpgStore.replace_repo_edges` 持久化 `IMPORT` / `CALL` 并清理过期 blob 边 | `CpgStore.get_edges` 查询与回归测试 |
 
-其他边界：
+其他边界（能做什么 / 不能做什么）：
 
 - **宽视图与聚焦视图并存**：`suggested_allowed_paths` 保持 1-hop/2-hop 文件级导入保守覆盖；`focused_allowed_paths` 支持结合 `changed_lines` / `auto_narrow_from_git` 按 Git Diff Hunk 窄化到变更符号（排除无关兄弟符号与仅 import 测试），同时提供 `focused_production_paths` / `focused_test_paths` 分区视图。
-- **符号表采用模块限定主键 + 裸名多值索引与外部降噪**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射。`SymbolVisitor` 支持单层 `var.method()`、导入别名 `as`、函数返回注解链式调用（`fn().method()`）与跨方法 `self.<attr>.method()` 类型推断；外部库、内置及 `sys.stdlib_module_names` 调用分流至 `external_calls`。
-- **多语言与配置资产覆盖**：`src/adk_dev_flow/resource_graph.py` 覆盖 `.json`、`.toml`、`.yml`/`.yaml`、`.html` 及 `.js`/`.ts`/`.tsx` 的路径引用、Python entrypoint 与 ESM/CJS 导入边（`impacted_resources`），`.md` 由 `index_docs()` 联动 OKF 挂载；跨函数仍不构造全局合并 CFG/DFG。
+- **符号表采用模块限定主键 + 裸名多值索引与外部降噪**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射。`SymbolVisitor` 支持单层 `var.method()`、导入别名 `as`、函数返回注解链式调用（`fn().method()`）与跨方法 `self.<attr>.method()` 类型推断；外部库、内置、`sys.stdlib_module_names` 及标准库构造类调用分流至 `external_calls`。
+- **多语言与配置资产覆盖**：`src/adk_dev_flow/resource_graph.py` 覆盖 `.json`、`.toml`、`.yml`/`.yaml`、`.html` 及 `.js`/`.ts`/`.tsx` 的路径引用、Python entrypoint、ESM/CJS 导入边与 `/api/*` 端点关联（`impacted_resources`），`.md` 由 `index_docs()` 联动 OKF 挂载。
+- **静态分析明确边界（不能做什么）**：
+  1. **过程内 CFG/DFG 不跨函数合并**：`trace_data_flow()` 与 `audit_ast_diff` 的数据流仅在单个函数/方法体内追踪，不跨函数调用返回值或 `self.<attr>` 拼接过程间 DFG；
+  2. **无注解动态表达式 `<expr>.*` 保守保留**：当接收者缺少类型注解或来自容器下标（如 `handlers[k].run()`）时，保留在 `unresolved_calls` 中不生成虚假 `CALL` 边（符号级查询可能漏掉此类调用方，需依赖文件级 `import` 兜底）；
+  3. **`@classmethod` 的 `cls()` 保守保留**：工厂方法中的 `cls(...)` 保留为裸调用 `"cls"` 而不静态展开为具体子类 `__init__`；
+  4. **纯静态快照**：不做运行时注入/猴子补丁分析，也不代替单元测试验收业务逻辑。
 
 ---
 
 ## 核实记录
 
-2026-11-27 对照源码与实测核对：第 2 节的节点类型、边类型、类名和被压平的语句类型、第 3 节的三条 PRAGMA 与 zlib 压缩、第 5 节的 sink 列表、作用域隔离与 fail-closed 行为，与 `src/adk_dev_flow/cpg.py`、`src/adk_dev_flow/ast_graph.py` 一致。默认存储路径 `.adk/cache/cpg_cache.db` 见 `ast_graph.py:379-383`。
+2026-11-29（`HEAD = 204fb40`，`SCHEMA_VERSION = 6`）对照源码与干净清库重建实测核对（Windows，78 个索引 `.py` 文件、1,260 个定义、15 个去重非 Python 资源 Blob）：
 
-第 4 节的实测（Windows，本仓库 65 个 `.py`）：不带存储的全量 `index_repo()` 约 0.6 秒；带 CAS 存储的 `sync_git` 在缓存全命中时 `parsed_files` 为 0，一次约 0.36 秒（三次测量 359 到 363 毫秒）。原文的「<15ms」和「3~8ms」没有复现，已从正文移除。第 3 节的压缩率 70%+ 未复核。
+- **性能与 CAS 分层**：Cold `sync_git()` **4,033.6 ms**；Warm `sync_git()`（100% CAS 命中 + `last_edges_commit_oid` 写边跳过 + CFG/DFG 全量惰性未解压）**74.2 ms**；Clean `sync_working_tree()` **138.4 ms**；SQLite 库体积 **2,208.0 KB**（其中 `ast_json_zlib` 仅 **155.9 KB**，`cpg_json_zlib` **478.8 KB**，`cpg_resource_cache` **1.9 KB**）。
+- **边规模与解析率**：持久化 `cpg_edges` 共 **2,860** 条（`241 IMPORT + 2,619 CALL`），非 Python 跨资源链接 **14** 条（含 `/api/*` 端点与 `dashboard.py` ↔ 前端/配置联动）；`get_resolution_metrics()` 为 `internal_resolved=2,619`、`external_ignored=4,083`、`truly_unresolved=3,433`（`internal_resolution_rate=0.4327`）。
+- **审计与门禁**：`scripts/deep_ast_audit.py` 聚焦视图（`focused+upstream`）Recall **100.0%**（`FN=[]`）、Precision **36.8%**；骨架提取 22 模块 **100%** 可编译/幂等/签名保留（压缩率 **69.0%**）；10 项对抗样例 **100.0% (10/10)**；`okf.validate_repo(check_code=True)` 通过（`valid=True, errors=[]`），全量 `pytest -q` **357 passed**。默认存储路径 `.adk/cache/cpg_cache.db` 见 `CodeGraph.__init__`（`src/adk_dev_flow/ast_graph.py`）。
