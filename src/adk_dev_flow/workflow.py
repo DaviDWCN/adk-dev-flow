@@ -1510,7 +1510,11 @@ def build_dev_workflow(
                     "- 工兵本轮对隔离 worktree 零改动：基线以来无提交且无未提交变更，判定为空转违规"
                 )
             if spec.extra_dependencies:
-                await sync_worktree_dependencies(worktree, repo_root, spec.extra_dependencies)
+                dep_ok, dep_msg = await sync_worktree_dependencies(
+                    worktree, repo_root, spec.extra_dependencies
+                )
+                if not dep_ok:
+                    failure_sections.append(f"[extra_dependencies sync_error]\n{dep_msg}")
 
             # Step 2: Prepare subprocess environment with worktree sources prioritized in PYTHONPATH
             subproc_env = dict(os.environ)

@@ -248,6 +248,38 @@ class TestFlowServiceLifecycle(unittest.IsolatedAsyncioTestCase):
             fin = await svc.flow_finalize(run_id, remove_worktree=False)
             self.assertEqual(fin["status"], "MR_READY")
 
+    async def test_flow_service_detects_runtime_source_and_skill_drift(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pkg = repo / "src" / "adk_dev_flow"
+            tpl = pkg / "templates"
+            tpl.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("__version__ = '0.2.3'\n", encoding="utf-8")
+            (tpl / "SKILL.md").write_text("# v1 skill\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+
+            store = StateStore(repo)
+            svc = self.mcp_server.FlowService(repo, store)
+            init_res = await svc.flow_init("drift test")
+            run_id = init_res["run_id"]
+
+            # Clean immediately after startup -> no warning
+            st_clean = svc.flow_status(run_id)
+            self.assertNotIn("stale_runtime_warning", st_clean)
+            act_clean = svc.flow_active_runs()
+            self.assertNotIn("stale_runtime_warning", act_clean)
+
+            # Edit on-disk template/source after startup -> surfaces stale_runtime_warning
+            (tpl / "SKILL.md").write_text("# v2 updated skill\n", encoding="utf-8")
+            st_drifted = svc.flow_status(run_id)
+            self.assertTrue(st_drifted.get("stale_runtime_warning"))
+            act_drifted = svc.flow_active_runs()
+            self.assertTrue(act_drifted.get("stale_runtime_warning"))
+
 
 if __name__ == "__main__":
     unittest.main()

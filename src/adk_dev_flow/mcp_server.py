@@ -140,6 +140,29 @@ class FlowService:
                 recovery_grace_period = 0.0 if "PYTEST_CURRENT_TEST" in os.environ else 600.0
         # Mark any in-flight runs left over from a prior server restart as ESCALATED.
         self.recovered_runs = self.store.recover_orphaned_runs(grace_period_seconds=recovery_grace_period)
+        try:
+            from adk_dev_flow.plugin_builder import compute_source_runtime_fingerprint
+
+            self._startup_source_fingerprint = compute_source_runtime_fingerprint(self.repo_root)
+        except Exception:
+            self._startup_source_fingerprint = None
+
+    def _check_runtime_code_drift(self) -> str | None:
+        """Detect on-disk source/template edits made after this FlowService process started."""
+        if not self._startup_source_fingerprint:
+            return None
+        try:
+            from adk_dev_flow.plugin_builder import compute_source_runtime_fingerprint
+
+            current = compute_source_runtime_fingerprint(self.repo_root)
+        except Exception:
+            return None
+        if current and current != self._startup_source_fingerprint:
+            return (
+                "检测到工作区 src/adk_dev_flow/ 源码或 SKILL.md 模板已于 MCP 进程启动后更新；"
+                "建议执行 `adk-dev-flow-sync-plugin` 并重载 MCP 进程/会话，以确保运行时逻辑与文档保持同步。"
+            )
+        return None
 
     def _register_task(self, run_id: str, task: asyncio.Task[None]) -> None:
         self.bg_tasks[run_id] = task
@@ -1054,6 +1077,9 @@ class FlowService:
                 "流水线已熔断 (ESCALATED)。可通过 flow_resume 注入补充指令恢复，"
                 "或调用 flow_unlock / flow_abort 退出并解除主工作区锁定。"
             )
+        drift_warning = self._check_runtime_code_drift()
+        if drift_warning:
+            res["stale_runtime_warning"] = drift_warning
         return res
 
     def flow_unlock(self, run_id: str | None = None, force: bool = False) -> dict[str, Any]:
@@ -1311,7 +1337,11 @@ class FlowService:
             }
             for r in runs
         ]
-        return {"active_runs": items, "count": len(items)}
+        res: dict[str, Any] = {"active_runs": items, "count": len(items)}
+        drift_warning = self._check_runtime_code_drift()
+        if drift_warning:
+            res["stale_runtime_warning"] = drift_warning
+        return res
 
     def flow_dashboard(self, run_id: str | None = None) -> dict[str, Any]:
         """获取或生成用于像素工坊动画看板的运行态数据。"""

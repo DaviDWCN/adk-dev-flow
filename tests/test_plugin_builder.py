@@ -7,6 +7,7 @@ from pathlib import Path
 
 from adk_dev_flow.plugin_builder import (
     build_plugin_bundle,
+    check_plugin_sync_status,
     cli_main,
     extract_pyproject_version,
     generate_logo_svg,
@@ -149,6 +150,78 @@ class TestPluginBuilder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exit_code = cli_main(["--repo-root", str(self.repo_root), "--no-global"])
             self.assertEqual(exit_code, 0)
+
+    def test_build_plugin_bundle_preserves_custom_command_and_abs_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "adk-dev-flow"
+            target.mkdir()
+            custom_cfg = {
+                "mcpServers": {
+                    "adk-dev-flow": {
+                        "command": r"D:\workspace\adk-dev-flow\.venv\Scripts\python.exe",
+                        "args": ["-m", "adk_dev_flow.mcp_server", "--verbose"],
+                        "env": {
+                            "PYTHONUNBUFFERED": "1",
+                            "REPO_ROOT": r"D:\workspace\adk-dev-flow",
+                            "PYTHONPATH": r"D:\workspace\adk-dev-flow\src",
+                        },
+                    }
+                }
+            }
+            (target / "mcp_config.json").write_text(json.dumps(custom_cfg), encoding="utf-8")
+            (target / ".mcp.json").write_text(json.dumps(custom_cfg), encoding="utf-8")
+
+            build_plugin_bundle(self.repo_root, target)
+            srv = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["adk-dev-flow"]
+            self.assertEqual(srv["command"], r"D:\workspace\adk-dev-flow\.venv\Scripts\python.exe")
+            self.assertEqual(srv["args"], ["-m", "adk_dev_flow.mcp_server", "--verbose"])
+            self.assertEqual(srv["env"]["REPO_ROOT"], r"D:\workspace\adk-dev-flow")
+            self.assertEqual(srv["env"]["PYTHONPATH"], r"D:\workspace\adk-dev-flow\src")
+
+            # Opt-in reset restores default pythonw / REPO_ROOT="."
+            build_plugin_bundle(self.repo_root, target, reset_mcp_config=True)
+            srv_reset = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["adk-dev-flow"]
+            self.assertEqual(srv_reset["command"], "pythonw")
+            self.assertEqual(srv_reset["args"], ["-m", "adk_dev_flow.mcp_server"])
+            self.assertEqual(srv_reset["env"]["REPO_ROOT"], ".")
+
+    def test_check_plugin_sync_status_and_cli_check_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / "repo"
+            fake_global = Path(tmp) / "global_plugin"
+            tpl_dir = fake_root / "src" / "adk_dev_flow" / "templates"
+            hooks_dir = tpl_dir / "hooks"
+            hooks_dir.mkdir(parents=True)
+            (fake_root / "pyproject.toml").write_text('version = "0.2.9"\n', encoding="utf-8")
+            (tpl_dir / "SKILL.md").write_text("# Skill v1\n", encoding="utf-8")
+            (tpl_dir / "engineering_rules.md").write_text("---\ntype: rule\n---\n# Rules v1\n", encoding="utf-8")
+            (tpl_dir / "dashboard.html").write_text("<html>v1</html>\n", encoding="utf-8")
+            (hooks_dir / "hooks.json").write_text("{}\n", encoding="utf-8")
+            (hooks_dir / "enforce_flow.py").write_text("print('ok')\n", encoding="utf-8")
+
+            # Before sync: drifted / missing
+            st_before = check_plugin_sync_status(fake_root, global_target=fake_global)
+            self.assertFalse(st_before["in_sync"])
+            self.assertEqual(cli_main(["--repo-root", str(fake_root), "--no-global", "--check"]), 1)
+
+            sync_plugin_all(fake_root, install_global=False)
+            build_plugin_bundle(fake_root, fake_global)
+            st_synced = check_plugin_sync_status(fake_root, global_target=fake_global)
+            self.assertTrue(st_synced["in_sync"], st_synced)
+            self.assertEqual(cli_main(["--repo-root", str(fake_root), "--no-global", "--check"]), 0)
+
+            # Mutate SKILL.md -> drift detected immediately
+            (tpl_dir / "SKILL.md").write_text("# Skill v2 changed\n", encoding="utf-8")
+            st_drifted = check_plugin_sync_status(fake_root, global_target=fake_global)
+            self.assertFalse(st_drifted["in_sync"])
+            self.assertTrue(
+                any("SKILL.md" in item for item in st_drifted["repo_plugin"]["drifted_files"]),
+                st_drifted,
+            )
+
+        # Live repository plugin/adk-dev-flow must always stay synced with templates/
+        repo_status = check_plugin_sync_status(self.repo_root, check_global=False)
+        self.assertTrue(repo_status["in_sync"], repo_status)
 
 
 if __name__ == "__main__":

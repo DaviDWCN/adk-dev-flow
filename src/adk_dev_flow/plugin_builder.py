@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -129,7 +130,12 @@ def extract_pyproject_version(repo_root: Path) -> str:
     return "0.2.0"
 
 
-def build_plugin_bundle(repo_root: Path, target_dir: Path) -> dict[str, Any]:
+def build_plugin_bundle(
+    repo_root: Path,
+    target_dir: Path,
+    *,
+    reset_mcp_config: bool = False,
+) -> dict[str, Any]:
     """Generate or update the full plugin bundle in the specified directory."""
     root = repo_root.resolve()
     target = target_dir.resolve()
@@ -183,17 +189,29 @@ def build_plugin_bundle(repo_root: Path, target_dir: Path) -> dict[str, Any]:
     )
 
     # 2. mcp_config.json & .mcp.json
-    # Runner: `python -m adk_dev_flow.mcp_server` with the repo installed via
-    # `pip install -e <repo-root>`. This works with any system Python >= 3.11.
-    # Preserve existing user-defined environment variables if previously present.
+    # Preserve existing user-defined command, args, and environment variables
+    # (such as custom .venv python.exe, absolute REPO_ROOT, PYTHONPATH, or tokens)
+    # unless reset_mcp_config=True is explicitly requested.
+    existing_command = ""
+    existing_args: list[str] | None = None
     existing_env: dict[str, str] = {}
-    for existing_file in (target / "mcp_config.json", target / ".mcp.json"):
-        if existing_file.is_file():
+    if not reset_mcp_config:
+        for existing_file in (target / "mcp_config.json", target / ".mcp.json"):
+            if not existing_file.is_file():
+                continue
             try:
                 prev_data = json.loads(existing_file.read_text(encoding="utf-8"))
-                prev_env = prev_data.get("mcpServers", {}).get("adk-dev-flow", {}).get("env", {})
-                if isinstance(prev_env, dict):
-                    existing_env.update(prev_env)
+                prev_srv = prev_data.get("mcpServers", {}).get("adk-dev-flow", {})
+                if isinstance(prev_srv, dict):
+                    cmd_val = prev_srv.get("command")
+                    if isinstance(cmd_val, str) and cmd_val.strip() and not existing_command:
+                        existing_command = cmd_val.strip()
+                    args_val = prev_srv.get("args")
+                    if isinstance(args_val, list) and args_val and existing_args is None:
+                        existing_args = [str(a) for a in args_val]
+                    prev_env = prev_srv.get("env", {})
+                    if isinstance(prev_env, dict):
+                        existing_env.update({str(k): str(v) for k, v in prev_env.items()})
             except Exception:
                 pass
 
@@ -203,17 +221,18 @@ def build_plugin_bundle(repo_root: Path, target_dir: Path) -> dict[str, Any]:
     }
     merged_env.update(existing_env)
     merged_env["PYTHONUNBUFFERED"] = "1"
-    merged_env["REPO_ROOT"] = "."
+    if reset_mcp_config or not (existing_env.get("REPO_ROOT") or "").strip():
+        merged_env["REPO_ROOT"] = "."
 
     mcp_config_data = {
         "mcpServers": {
             "adk-dev-flow": {
                 # pythonw: GUI-subsystem interpreter — no console window flash on
                 # Windows when the host spawns us repeatedly (session start / reload).
-                "command": "pythonw",
-                "args": [
+                "command": existing_command or "pythonw",
+                "args": existing_args if existing_args is not None else [
                     "-m",
-                    "adk_dev_flow.mcp_server"
+                    "adk_dev_flow.mcp_server",
                 ],
                 "env": merged_env,
             }
@@ -374,11 +393,138 @@ def sync_mcp_tool_schemas(extra_dirs: list[Path] | None = None) -> list[str]:
     return written
 
 
-def sync_plugin_all(repo_root: Path, install_global: bool = True) -> dict[str, Any]:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_source_runtime_fingerprint(repo_root: Path) -> str | None:
+    """Compute a deterministic digest of adk_dev_flow runtime code & templates under *repo_root*.
+
+    Returns ``None`` for external repositories that do not contain ``src/adk_dev_flow``.
+    """
+    pkg_dir = repo_root.resolve() / "src" / "adk_dev_flow"
+    if not pkg_dir.is_dir():
+        return None
+    hasher = hashlib.sha256()
+    watched_files: list[Path] = []
+    for sub in sorted(pkg_dir.glob("*.py")):
+        watched_files.append(sub)
+    tpl_dir = pkg_dir / "templates"
+    if tpl_dir.is_dir():
+        for sub in sorted(p for p in tpl_dir.rglob("*") if p.is_file()):
+            watched_files.append(sub)
+    if not watched_files:
+        return None
+    for path in watched_files:
+        rel = path.relative_to(pkg_dir).as_posix()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def _compare_bundle_against_source(root: Path, target_dir: Path) -> dict[str, Any]:
+    """Compare generated plugin bundle artifacts in *target_dir* against *root* templates."""
+    expected_version = extract_pyproject_version(root)
+    drifted: list[str] = []
+    target = target_dir.resolve()
+    if not target.is_dir():
+        return {
+            "target_dir": str(target),
+            "exists": False,
+            "in_sync": False,
+            "expected_version": expected_version,
+            "actual_version": None,
+            "drifted_files": ["(plugin directory missing)"],
+        }
+
+    actual_version: str | None = None
+    pj = target / "plugin.json"
+    if pj.is_file():
+        try:
+            actual_version = str(json.loads(pj.read_text(encoding="utf-8")).get("version") or "")
+        except Exception:
+            actual_version = None
+    if actual_version != expected_version:
+        drifted.append(f"plugin.json (version {actual_version!r} != {expected_version!r})")
+
+    tpl_dir = root / "src" / "adk_dev_flow" / "templates"
+    expected_pairs: list[tuple[str, bytes]] = []
+    src_skill = tpl_dir / "SKILL.md"
+    if src_skill.is_file():
+        expected_pairs.append(("skills/deterministic-dev/SKILL.md", src_skill.read_bytes()))
+    src_rules = tpl_dir / "engineering_rules.md"
+    text_normalized_pairs: list[tuple[str, str]] = []
+    if src_rules.is_file():
+        clean_rules = strip_yaml_frontmatter(src_rules.read_text(encoding="utf-8")) + "\n"
+        text_normalized_pairs.append(("rules/AGENTS.md", clean_rules.replace("\r\n", "\n")))
+    src_dash = tpl_dir / "dashboard.html"
+    if src_dash.is_file():
+        expected_pairs.append(("assets/dashboard.html", src_dash.read_bytes()))
+    for hook_name in ("hooks.json", "enforce_flow.py"):
+        src_hook = tpl_dir / "hooks" / hook_name
+        if src_hook.is_file():
+            expected_pairs.append((f"hooks/{hook_name}", src_hook.read_bytes()))
+
+    for rel_dest, expected_bytes in expected_pairs:
+        dest_file = target / rel_dest
+        if not dest_file.is_file():
+            drifted.append(f"{rel_dest} (missing)")
+        elif _sha256_bytes(dest_file.read_bytes()) != _sha256_bytes(expected_bytes):
+            drifted.append(f"{rel_dest} (sha256 mismatch)")
+
+    for rel_dest, expected_text in text_normalized_pairs:
+        dest_file = target / rel_dest
+        if not dest_file.is_file():
+            drifted.append(f"{rel_dest} (missing)")
+        else:
+            actual_text = dest_file.read_text(encoding="utf-8").replace("\r\n", "\n")
+            if _sha256_bytes(actual_text.encode("utf-8")) != _sha256_bytes(expected_text.encode("utf-8")):
+                drifted.append(f"{rel_dest} (sha256 mismatch)")
+
+    return {
+        "target_dir": str(target),
+        "exists": True,
+        "in_sync": len(drifted) == 0,
+        "expected_version": expected_version,
+        "actual_version": actual_version,
+        "drifted_files": drifted,
+    }
+
+
+def check_plugin_sync_status(
+    repo_root: Path,
+    *,
+    check_global: bool = True,
+    global_target: Path | None = None,
+) -> dict[str, Any]:
+    """Verify whether built-in plugin/ and global plugin match src/adk_dev_flow/templates."""
+    root = repo_root.resolve()
+    repo_status = _compare_bundle_against_source(root, root / "plugin" / "adk-dev-flow")
+    global_status: dict[str, Any] | None = None
+    in_sync = repo_status["in_sync"]
+    if check_global:
+        g_dir = global_target or (get_default_gemini_plugins_dir() / "adk-dev-flow")
+        global_status = _compare_bundle_against_source(root, g_dir)
+        in_sync = in_sync and global_status["in_sync"]
+    return {
+        "in_sync": in_sync,
+        "repo_plugin": repo_status,
+        "global_plugin": global_status,
+    }
+
+
+def sync_plugin_all(
+    repo_root: Path,
+    install_global: bool = True,
+    *,
+    reset_mcp_config: bool = False,
+) -> dict[str, Any]:
     """Synchronize plugin files into the repo's plugin/ directory, ~/.gemini/config/plugins/adk-dev-flow, and the repo's CodeBuddy local marketplace manifest."""
     root = repo_root.resolve()
     repo_plugin_dir = root / "plugin" / "adk-dev-flow"
-    repo_res = build_plugin_bundle(root, repo_plugin_dir)
+    repo_res = build_plugin_bundle(root, repo_plugin_dir, reset_mcp_config=reset_mcp_config)
 
     manifest_path = write_codebuddy_marketplace_manifest(root, repo_res["version"])
 
@@ -386,7 +532,7 @@ def sync_plugin_all(repo_root: Path, install_global: bool = True) -> dict[str, A
     schemas_written: list[str] = []
     if install_global:
         global_target = get_default_gemini_plugins_dir() / "adk-dev-flow"
-        global_res = build_plugin_bundle(root, global_target)
+        global_res = build_plugin_bundle(root, global_target, reset_mcp_config=reset_mcp_config)
         schemas_written = sync_mcp_tool_schemas()
 
     return {
@@ -394,6 +540,7 @@ def sync_plugin_all(repo_root: Path, install_global: bool = True) -> dict[str, A
         "global_plugin": global_res,
         "codebuddy_manifest": str(manifest_path),
         "schemas_written": schemas_written,
+        "sync_status": check_plugin_sync_status(root, check_global=install_global),
     }
 
 
@@ -414,10 +561,29 @@ def cli_main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not synchronize to global ~/.gemini/config/plugins directory.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check plugin/template sync status without writing files; exits 1 on drift.",
+    )
+    parser.add_argument(
+        "--reset-mcp-config",
+        action="store_true",
+        help="Reset existing mcp_config.json/.mcp.json command and REPO_ROOT to template defaults.",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.repo_root).resolve()
-    res = sync_plugin_all(root, install_global=not args.no_global)
+    if args.check:
+        status = check_plugin_sync_status(root, check_global=not args.no_global)
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0 if status["in_sync"] else 1
+
+    res = sync_plugin_all(
+        root,
+        install_global=not args.no_global,
+        reset_mcp_config=args.reset_mcp_config,
+    )
 
     print("=" * 60)
     print("🔌 ADK Dev Flow Plugin 同步构建完成")

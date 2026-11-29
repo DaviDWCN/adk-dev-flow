@@ -312,3 +312,39 @@ class TestPreLockAndDeliveryHardeningRound2(unittest.IsolatedAsyncioTestCase):
         res = await publish_node(prep_out)
         self.assertEqual(res["status"], "MR_READY", res)
         self.assertNotIn("marker.txt", _git(wt, "show", "--stat", "--oneline", "HEAD"))
+
+    async def test_verify_python_node_fails_closed_when_extra_dependencies_sync_fails(self) -> None:
+        """verify_python_node must fail-closed if sync_worktree_dependencies returns (False, err)."""
+        run_id = "verify-dep-fail-01"
+        self.store.create_run(run_id, issue_iid=23)
+        spec = SpecContract(
+            issue_iid=23,
+            title="Fail-closed extra_dependencies in verify",
+            summary="Do not ignore sync failure",
+            allowed_paths=["src/mypkg/"],
+            acceptance_test_path="tests/test_solve.py",
+            acceptance_test_code="def test_solve():\n    assert True\n",
+            require_tdd_red=False,
+            require_mutation_gate=False,
+            extra_dependencies=["requests; echo pwned"],
+            tasks=[AtomicTask(id="T1", title="Solve", description="Edit", target_files=["src/mypkg/__init__.py"])],
+        )
+        self.store.update_run(run_id, status="SPEC_LOCKED", spec_json=spec.model_dump_json())
+
+        wf = build_dev_workflow(self.repo, self.store, _FailingMrAfterPushForge(fail_mr=False), run_id=run_id)
+        prep_node = _extract_node(wf, "prepare_worktree_node")
+        verify_node = _extract_node(wf, "verify_python_node")
+
+        with patch("adk_dev_flow.workflow.sync_worktree_dependencies", return_value=(True, "ok")):
+            prep_out = await prep_node(json.dumps({"spec": spec.model_dump()}))
+
+        wt = Path(prep_out["worktree"])
+        (wt / "src" / "mypkg" / "__init__.py").write_text("def solve(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+
+        with patch("adk_dev_flow.workflow.sync_worktree_dependencies", return_value=(False, "dep sync blocked")):
+            ev = await verify_node(prep_out)
+
+        route = getattr(ev, "route", None)
+        self.assertNotEqual(route, "approved")
+        run_row = self.store.get_run(run_id)
+        self.assertIn("dep sync blocked", run_row.get("last_error_log") or "")
