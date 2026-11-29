@@ -138,20 +138,20 @@ flowchart TD
 
 ---
 
-## 6. 现状与边界（2026-11-27 实测）
+## 6. 现状与边界（2026-11-29 实测）
 
 | 层 | 构建情况 | 读取方 |
 |---|---|---|
-| AST 符号表（定义、导入、调用名） | `sync_git`（默认）/ `index_repo`（非 Git 回退） | 影响面分析、骨架生成、调用方签名；流水线在用 |
+| AST 符号表（定义、导入、类型/赋值方法绑定） | `sync_git`（默认，跳过 `plugin/<bundle>` 构建副本）/ `index_repo`（非 Git 回退） | 影响面分析（`suggested_allowed_paths`、`focused_allowed_paths`、`upstream_dependencies`）、上下游骨架生成、调用方签名；流水线在用 |
 | 过程内 CFG | 随 `FileCpg` 构建并入库 | 无 |
 | 过程内 DFG | 同上 | 第 5 节的污点检查（按函数/方法作用域现场重建）；`CodeGraph.trace_data_flow` 没有外部调用方 |
-| CAS 存储与提交快照 | `CpgStore` 默认启用（`.adk/cache/cpg_cache.db`） | `CodeGraph.sync_git`（`analyze_impact` 与测试） |
+| CAS 存储与提交快照 | `CpgStore` 默认启用（`.adk/cache/cpg_cache.db`，`SCHEMA_VERSION = 3`） | `CodeGraph.sync_git`（`analyze_impact` 与测试） |
 | 跨文件边表（`CpgStore.put_edges` / `get_edges`） | 有实现 | 无 |
 
 其他边界：
 
-- **影响面是文件级**：按导入关系取一跳和两跳的依赖方。本仓库改 `mutation.py` 会报出 15 个测试文件，其中提到它的只有 1 个。
-- **符号表采用模块限定主键 + 裸名多值索引**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射（实测全库 871 个独立符号名中 16 个重名，如 `main`、`cli_main`、`_get_call_name`）。裸名重名时 `analyze_impact` 命中全部定义并在 `ambiguous_symbols` 标出歧义，支持 `module:symbol` / `module.symbol` / `path:symbol` 限定查询；调用方归属遵循「同文件定义 ➔ 全局唯一裸名 ➔ 记入 `unresolved_calls`」规则。
+- **宽视图与聚焦视图并存**：`suggested_allowed_paths` 保持 1-hop/2-hop 文件级导入保守覆盖；`focused_allowed_paths` 结合符号级调用方收敛至直接交互范围（实测 `ast_graph.py` 由 `43` 缩窄为 `15`，配合只读 `upstream_dependencies` 覆盖 `deep_ast_audit.py` 动态轨迹 `5/5` 零漏报）。
+- **符号表采用模块限定主键 + 裸名多值索引**：`qualified_symbol_to_file` 以 `module:symbol` 为键精确定位，`symbol_to_files` 保留裸名到所有定义文件的映射。`SymbolVisitor` 支持单层 `var.method()` 的注解/构造/`with` 类型推断（归属为 `Class.method` 并按 `internal_imports` 跨文件消歧），多层链式属性调用（如 `self.store.get_run()`）仍记入 `unresolved_calls`。
 - **只收 `.py`**：`mod/` 下的 TypeScript、JavaScript 和看板 HTML 既不在图里，也不在门禁里。
 - **没有跨函数的边**：CFG 和 DFG 都止于函数边界，调用关系只有符号名级的 `reverse_symbol_calls`。
 

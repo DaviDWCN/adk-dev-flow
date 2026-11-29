@@ -110,6 +110,13 @@ def run_dynamic_trace_experiment() -> dict[str, Any]:
     recall = len(tp) / (len(tp) + len(fn)) if (tp or fn) else 1.0
     precision = len(tp) / (len(tp) + len(fp)) if (tp or fp) else 1.0
 
+    focused_predicted = set(static_report.focused_allowed_paths) | set(static_report.upstream_dependencies)
+    f_tp = focused_predicted.intersection(dynamically_interacting_files)
+    f_fp = focused_predicted - dynamically_interacting_files
+    f_fn = dynamically_interacting_files - focused_predicted
+    f_recall = len(f_tp) / (len(f_tp) + len(f_fn)) if (f_tp or f_fn) else 1.0
+    f_precision = len(f_tp) / (len(f_tp) + len(f_fp)) if (f_tp or f_fp) else 1.0
+
     return {
         "target": target_rel,
         "predicted_files_count": len(predicted_files),
@@ -119,6 +126,10 @@ def run_dynamic_trace_experiment() -> dict[str, Any]:
         "false_negatives_missed": sorted(list(fn)),
         "recall": round(recall, 4),
         "precision": round(precision, 4),
+        "focused_files_count": len(focused_predicted),
+        "focused_recall": round(f_recall, 4),
+        "focused_precision": round(f_precision, 4),
+        "focused_false_negatives": sorted(list(f_fn)),
     }
 
 
@@ -385,6 +396,11 @@ def main():
     print(f"  ⚡ 动态捕捉交互文件  : {dyn_res['dynamic_files_count']} 个")
     print(f"  🎯 召回率 (Recall)   : {dyn_res['recall'] * 100:.1f}% ({'零漏报 (Sound)' if dyn_res['recall'] == 1.0 else '存在漏报!'})")
     print(f"  📐 精确率 (Precision): {dyn_res['precision'] * 100:.1f}%")
+    print(
+        f"  🔎 聚焦视图 (focused+upstream): {dyn_res['focused_files_count']} 个文件 | "
+        f"Recall {dyn_res['focused_recall'] * 100:.1f}% | Precision {dyn_res['focused_precision'] * 100:.1f}% | "
+        f"FN={dyn_res['focused_false_negatives']}"
+    )
     print(f"  ✅ 命中文件 (TP)     : {dyn_res['true_positives']}")
     print(f"  ⚠️  保守过近似 (FP)  : {dyn_res['false_positives_over_approx']}")
     print(f"  ❌ 遗漏漏报 (FN)     : {dyn_res['false_negatives_missed']}")

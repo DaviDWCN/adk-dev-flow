@@ -769,6 +769,17 @@ class CodeGraph:
                     else:
                         self.unresolved_calls.setdefault(caller_qual, set()).add(called)
 
+    def _should_ignore_rel_path(self, rel_path: str) -> bool:
+        """Return True for ignored runtime dirs and generated IDE plugin bundle copies."""
+        parts = rel_path.replace("\\", "/").split("/")
+        if set(parts).intersection(self.DEFAULT_IGNORE_DIRS):
+            return True
+        if len(parts) >= 3 and parts[0] == "plugin":
+            bundle_root = self.repo_root / "plugin" / parts[1]
+            if (bundle_root / "plugin.json").is_file() or (bundle_root / ".codebuddy-plugin").is_dir():
+                return True
+        return False
+
     def index_repo(self, subdirs: list[str] | None = None) -> None:
         """Scan and build code graph across the repository."""
         self.file_index.clear()
@@ -786,7 +797,13 @@ class CodeGraph:
                 dirs[:] = [name for name in dirs if name not in self.DEFAULT_IGNORE_DIRS]
                 for file in files:
                     if file.endswith(".py"):
-                        py_files.append(Path(root) / file)
+                        p = Path(root) / file
+                        try:
+                            rel_check = p.resolve().relative_to(self.repo_root).as_posix()
+                        except ValueError:
+                            rel_check = p.as_posix()
+                        if not self._should_ignore_rel_path(rel_check):
+                            py_files.append(p)
 
         # 1. Parse all files
         for p in py_files:
@@ -880,8 +897,7 @@ class CodeGraph:
             # Only process python files and ignore ignored directories
             if not rel_path.endswith(".py"):
                 continue
-            path_parts = set(rel_path.split("/"))
-            if path_parts.intersection(self.DEFAULT_IGNORE_DIRS):
+            if self._should_ignore_rel_path(rel_path):
                 continue
 
             current_repo_files.add(rel_path)
@@ -984,7 +1000,7 @@ class CodeGraph:
         for rel_path in dirty_paths:
             if not rel_path.endswith(".py"):
                 continue
-            if set(rel_path.split("/")).intersection(self.DEFAULT_IGNORE_DIRS):
+            if self._should_ignore_rel_path(rel_path):
                 continue
             disk_path = self.repo_root / rel_path
             if not disk_path.is_file():

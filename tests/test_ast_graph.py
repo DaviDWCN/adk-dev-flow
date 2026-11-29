@@ -596,6 +596,26 @@ class TestQualifiedSymbolGraph(unittest.TestCase):
         ast_ctx = _build_ast_context(self.repo, ["src/pkg/core.py"])
         self.assertIn("UpstreamSchema", ast_ctx)
 
+    def test_code_graph_ignores_built_plugin_bundle_copies_but_keeps_user_plugin_packages(self) -> None:
+        built_hook = self.repo / "plugin" / "demo-plugin" / "hooks" / "enforce_flow.py"
+        built_hook.parent.mkdir(parents=True)
+        (self.repo / "plugin" / "demo-plugin" / "plugin.json").write_text('{"name": "demo"}', encoding="utf-8")
+        built_hook.write_text("def hook_fn():\n    return 1\n", encoding="utf-8")
+
+        real_pkg_plugin = self.repo / "src" / "pkg" / "plugin" / "real_mod.py"
+        real_pkg_plugin.parent.mkdir(parents=True)
+        real_pkg_plugin.write_text("def real_fn():\n    return 2\n", encoding="utf-8")
+
+        top_user_plugin = self.repo / "plugin" / "user_code" / "mod.py"
+        top_user_plugin.parent.mkdir(parents=True)
+        top_user_plugin.write_text("def user_fn():\n    return 3\n", encoding="utf-8")
+
+        with CodeGraph(self.repo) as cg:
+            cg.index_repo()
+            self.assertNotIn("plugin/demo-plugin/hooks/enforce_flow.py", cg.file_index)
+            self.assertIn("src/pkg/plugin/real_mod.py", cg.file_index)
+            self.assertIn("plugin/user_code/mod.py", cg.file_index)
+
 
 if __name__ == "__main__":
     unittest.main()

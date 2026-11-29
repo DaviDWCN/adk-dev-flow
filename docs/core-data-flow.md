@@ -82,7 +82,7 @@ flowchart TD
    - `flow_init` 在 `.adk/workflow.db` 写入 `status="SPEC_DRAFTING"`、`evidence_type="pipeline"`（此时 `branch=None`），同步 `.adk/active_run.json` 并尽力安装 `.git/hooks/pre-commit`（L2 登记门禁）。
    - `flow_adopt` 写入 `status="ADOPTED"`、`evidence_type="post_hoc"`，完成后由 `flow_adopt_finalize` 置为 `MR_READY`；任何活跃态均可经 `flow_abort` / `flow_abort_all` 终止为 `ABORTED`。
 2. **`flow_analyze_impact` & `flow_preflight_test` & `flow_pre_critic` / `flow_pre_critic_from_file`（Pre-Lock 证据链与 ADK Pre-Lock 子图）**：
-   - `flow_analyze_impact` 通过 `with CodeGraph(root)` 计算影响面/骨架（支持 `include_working_tree=True` 叠加未提交草稿），输出并回传 `impacted_docs`，**自动合并写入 `runs.prelock_json`**；若 `run_id` 处于 `SPEC_DRAFTING`，以 CAS 推进至 `SPEC_DESIGNED`（终态 `ABORTED` 等非 Pre-Lock 状态不改写）。
+   - `flow_analyze_impact` 通过 `with CodeGraph(root)` 计算影响面/骨架（支持 `include_working_tree=True` 叠加未提交草稿），输出并回传 `focused_allowed_paths`、`upstream_dependencies` 与 `impacted_docs`，**自动合并写入 `runs.prelock_json`**；若 `run_id` 处于 `SPEC_DRAFTING`，以 CAS 推进至 `SPEC_DESIGNED`（终态 `ABORTED` 等非 Pre-Lock 状态不改写）。
    - `flow_preflight_test` 通过 `run_isolated_tdd_red_preflight` 在**隔离临时 Git Worktree**（仓库尚无 `HEAD` 提交时回退至加锁主仓；支持 `extra_dependencies` 沙盒依赖同步）执行真实红灯预检，计算 `test_sha256` 并写入 `runs.prelock_json`；同时清理陈旧 `pre_critic_report` / `prelock_error` 并允许从 `PRE_CRITIC_REVIEWED` 回退重置为 `TEST_GENERATED`。
    - `flow_pre_critic` / `flow_pre_critic_from_file`（Step 3）调用只读 `run_pre_critic_review`（`CodeBuddyLlm` + `PreCriticReport` Schema）审查设计、影响面、`impacted_docs` 与验收测试完整性，并绑定 `test_sha256` 与 `spec_digest` 写入 `runs.prelock_json`；通过时 CAS 推进至 `PRE_CRITIC_REVIEWED`（`highlight_critic=True`），拒绝则拦截锁定。上述 3 步亦可通过 ADK `build_prelock_workflow` / `execute_prelock_workflow` 作为整段 ADK 状态机子图执行，失败时将 `prelock_error` 写入 `prelock_json` 并在返回值包含 `error`，成功则停在 Step 4 HITL 前。
 3. **`flow_lock_spec` / `flow_lock_spec_from_file` (`mcp_server.py`, `models.py`)**：
@@ -110,7 +110,7 @@ flowchart TD
 2. 若 `attempt == 0 and human_hint`：注入 `human_hint` 与最近 `last_error_log[-2000:]` 并标记 `REPAIRING`（消费后清空 `human_hint`）；
 3. 若 `attempt > 0`：注入 `last_error_log[-3000:]` 与 `Repair Hint`（读取 `node_input["worker_summary"]` / `worker_changed_files`，缺失时从 `attempt_logs` 最新记录读取；`verify_python_node` 在前序失败时会优先把物理审计得到的 `audit.touched_files` 回写至 `node_input["worker_changed_files"]` 与 `attempt_logs.changed_files`，不因工兵返回非 JSON 纯文本而丢失改动记录）；
 4. 若有 `spec.design_doc` 则追加架构设计正文；
-5. `_build_ast_context(worktree, spec.allowed_paths)`：在 `worktree` 内实例化 `CodeGraph(worktree)` 并输出目标骨架与直接调用方签名；
+5. `_build_ast_context(worktree, spec.allowed_paths)`：在 `worktree` 内实例化 `CodeGraph(worktree)` 并输出目标骨架、上游只读依赖骨架（`get_upstream_skeletons`）与直接调用方签名；
 6. `_load_okf_rules(worktree, repo_root, allowed_paths=spec.allowed_paths)`：从 `.adk/knowledge/rules/*.md` 过滤并注入匹配规则（未传入 `tags` 时，仅声明 `tags` 而无 `paths` 的规则会被跳过）。
 
 执行隔离（`codebuddy_bridge.py` + `guard.py`）：
