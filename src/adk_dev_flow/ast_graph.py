@@ -127,6 +127,7 @@ class ImpactReport:
     impacted_test_files: list[str] = field(default_factory=list)
     suggested_allowed_paths: list[str] = field(default_factory=list)
     impacted_callers: list[str] = field(default_factory=list)
+    impacted_docs: list[str] = field(default_factory=list)
     summary: str = ""
     ambiguous_symbols: dict[str, list[str]] = field(default_factory=dict)
 
@@ -137,6 +138,7 @@ class ImpactReport:
             "impacted_test_files": self.impacted_test_files,
             "suggested_allowed_paths": self.suggested_allowed_paths,
             "impacted_callers": self.impacted_callers,
+            "impacted_docs": list(self.impacted_docs),
             "summary": self.summary,
             "ambiguous_symbols": {k: list(v) for k, v in self.ambiguous_symbols.items()},
         }
@@ -395,6 +397,12 @@ class CodeGraph:
         self.reverse_symbol_calls: dict[str, set[str]] = {}
         # qualified_caller_symbol -> set of unresolved called names
         self.unresolved_calls: dict[str, set[str]] = {}
+        # Source snapshot cache aligned with file_index/file_cpgs ('git' vs 'working_tree')
+        self._file_sources: dict[str, str] = {}
+        self._snapshot_mode: str = "working_tree"
+        # Doc-Code linkage index: doc_rel_path -> referenced code files
+        self.doc_to_code_files: dict[str, set[str]] = {}
+        self.reverse_doc_deps: dict[str, set[str]] = {}
 
     def close(self) -> None:
         """Close backing CPG store if open."""
@@ -435,6 +443,7 @@ class CodeGraph:
 
         if not blob_oid:
             blob_oid = compute_git_blob_oid(code)
+        self._file_sources[rel_path] = code
 
         # 1. Check CAS cache in store
         if self.store is not None:
@@ -472,16 +481,20 @@ class CodeGraph:
         imports: list[str] = []
         internal_imports: list[str] = []
 
-        # Find all import statements
+        # Find all import statements (preserve relative level dots for package resolution)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
+                dots = "." * int(getattr(node, "level", 0) or 0)
+                prefix = f"{dots}{mod}." if mod else dots
                 for alias in node.names:
-                    full_import = f"{mod}.{alias.name}" if mod else alias.name
-                    imports.append(full_import)
+                    if alias.name == "*" and mod:
+                        imports.append(f"{dots}{mod}")
+                    else:
+                        imports.append(f"{prefix}{alias.name}" if prefix else alias.name)
 
         info = FileAstInfo(
             file_path=rel_path,
@@ -572,27 +585,51 @@ class CodeGraph:
         for bad_dot in ambiguous_dot_aliases:
             self._qualified_aliases.pop(bad_dot, None)
 
-        # Build module-to-file resolver map
+        # Build module-to-file resolver map (including package __init__.py entries)
         module_to_file: dict[str, str] = {}
         for rel in sorted(self.file_index.keys()):
             short_mod, full_mod = self._path_to_module(rel)
             module_to_file[full_mod] = rel
             module_to_file[short_mod] = rel
+            if rel.endswith("/__init__.py") or rel == "__init__.py":
+                for mod_variant in (full_mod, short_mod):
+                    if mod_variant.endswith(".__init__"):
+                        pkg_name = mod_variant[: -len(".__init__")]
+                        if pkg_name:
+                            module_to_file.setdefault(pkg_name, rel)
 
         # Resolve imports and build reverse dependencies
         for rel, info in sorted(self.file_index.items()):
             info.internal_imports.clear()
+            _, full_mod = self._path_to_module(rel)
+            pkg_parts = full_mod.split(".")[:-1]
             for imp in info.imports:
-                matched_file: str | None = None
-                if imp in module_to_file:
-                    matched_file = module_to_file[imp]
+                candidates: list[str] = []
+                if imp.startswith("."):
+                    level = len(imp) - len(imp.lstrip("."))
+                    rest = imp[level:]
+                    up = level - 1
+                    if up <= len(pkg_parts):
+                        base_parts = pkg_parts[:-up] if up > 0 else list(pkg_parts)
+                        resolved_parts = [*base_parts, *([rest] if rest else [])]
+                        if resolved_parts:
+                            candidates.append(".".join(resolved_parts))
                 else:
-                    parts = imp.split(".")
+                    candidates.append(imp)
+
+                matched_file: str | None = None
+                for cand in candidates:
+                    if cand in module_to_file:
+                        matched_file = module_to_file[cand]
+                        break
+                    parts = cand.split(".")
                     for i in range(len(parts) - 1, 0, -1):
                         prefix = ".".join(parts[:i])
                         if prefix in module_to_file:
                             matched_file = module_to_file[prefix]
                             break
+                    if matched_file:
+                        break
 
                 if matched_file and matched_file != rel:
                     info.internal_imports.append(matched_file)
@@ -636,6 +673,8 @@ class CodeGraph:
         """Scan and build code graph across the repository."""
         self.file_index.clear()
         self.file_cpgs.clear()
+        self._file_sources.clear()
+        self._snapshot_mode = "working_tree"
 
         dirs_to_scan = [self.repo_root / s for s in subdirs] if subdirs else [self.repo_root]
 
@@ -666,7 +705,7 @@ class CodeGraph:
         """Incrementally synchronize AST and CPG graph with Git repository tree.
 
         Uses git ls-tree to retrieve exact Git Blob OIDs.
-        Unchanged blobs hit the CAS cache (0 AST parsing overhead, <15ms).
+        Unchanged blobs hit the CAS cache (0 AST parsing overhead).
         Only modified or new blobs trigger AST/CFG/DFG extraction.
         """
         import subprocess
@@ -716,6 +755,7 @@ class CodeGraph:
             return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
 
         # 3. Parse tree entries
+        self._snapshot_mode = "git"
         parsed_files = 0
         cached_hits = 0
         current_tree_blobs: dict[str, str] = {}
@@ -757,6 +797,7 @@ class CodeGraph:
                     ast_info.file_path = rel_path
                     self.file_index[rel_path] = ast_info
                 self.file_cpgs[rel_path] = cached_cpg
+                self._file_sources.pop(rel_path, None)
             else:
                 # Cache miss: fetch the committed content from the git object
                 # store via cat-file. Never read the working tree — dirty
@@ -785,6 +826,7 @@ class CodeGraph:
         for f in to_remove:
             self.file_index.pop(f, None)
             self.file_cpgs.pop(f, None)
+            self._file_sources.pop(f, None)
 
         # Save snapshot
         self.store.put_commit_snapshot(commit_sha, current_tree_blobs)
@@ -797,6 +839,116 @@ class CodeGraph:
             "cached_hits": cached_hits,
             "total_files": len(current_repo_files),
         }
+
+    def sync_working_tree(self) -> dict[str, int]:
+        """Synchronize CAS-backed git baseline and overlay uncommitted working-tree Python edits."""
+        import subprocess
+        import sys
+
+        base_stats = self.sync_git()
+        if not (self.repo_root / ".git").exists():
+            return base_stats
+
+        run_kwargs: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        )
+        try:
+            status_res = subprocess.run(
+                ["git", "status", "--porcelain", "-z", "-uall"],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                check=True,
+                **run_kwargs,
+            )
+        except Exception:
+            self.index_repo()
+            return {"parsed_files": len(self.file_index), "cached_hits": 0, "total_files": len(self.file_index)}
+
+        tokens = status_res.stdout.split(b"\0")
+        dirty_paths: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if not entry or len(entry) < 4:
+                continue
+            status_code = entry[:2]
+            rel_raw = entry[3:].decode("utf-8", errors="replace").replace("\\", "/")
+            dirty_paths.append(rel_raw)
+            if status_code[:1] in (b"R", b"C") and idx < len(tokens):
+                old_raw = tokens[idx].decode("utf-8", errors="replace").replace("\\", "/")
+                idx += 1
+                dirty_paths.append(old_raw)
+
+        overlay_updated = 0
+        for rel_path in dirty_paths:
+            if not rel_path.endswith(".py"):
+                continue
+            if set(rel_path.split("/")).intersection(self.DEFAULT_IGNORE_DIRS):
+                continue
+            disk_path = self.repo_root / rel_path
+            if not disk_path.is_file():
+                self.file_index.pop(rel_path, None)
+                self.file_cpgs.pop(rel_path, None)
+                self._file_sources.pop(rel_path, None)
+                overlay_updated += 1
+                continue
+            try:
+                code = disk_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            oid = compute_git_blob_oid(code)
+            info, cpg = self.scan_file_cpg(rel_path, code=code, blob_oid=oid)
+            self.file_index[rel_path] = info
+            self.file_cpgs[rel_path] = cpg
+            overlay_updated += 1
+
+        self._snapshot_mode = "working_tree"
+        self._build_dependencies()
+        return {
+            **base_stats,
+            "working_tree_overlays": overlay_updated,
+            "total_files": len(self.file_index),
+        }
+
+    def _read_snapshot_source(self, rel_path: str) -> str | None:
+        """Read source code matching the active CodeGraph snapshot ('git' or 'working_tree')."""
+        if rel_path in self._file_sources:
+            return self._file_sources[rel_path]
+        if self._snapshot_mode == "git":
+            cpg = self.file_cpgs.get(rel_path)
+            blob_oid = getattr(cpg, "blob_oid", "") if cpg is not None else ""
+            if not blob_oid or not (self.repo_root / ".git").exists():
+                return None
+            import subprocess
+            import sys
+
+            run_kwargs: dict[str, Any] = (
+                {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            )
+            try:
+                cat_res = subprocess.run(
+                    ["git", "cat-file", "-p", blob_oid],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    check=True,
+                    **run_kwargs,
+                )
+                code = cat_res.stdout.decode("utf-8", errors="replace")
+                self._file_sources[rel_path] = code
+                return code
+            except Exception:
+                return None
+
+        p = self.repo_root / rel_path
+        if not p.is_file():
+            return None
+        try:
+            code = p.read_text(encoding="utf-8", errors="replace")
+            self._file_sources[rel_path] = code
+            return code
+        except Exception:
+            return None
 
     def trace_data_flow(
         self,
@@ -917,6 +1069,21 @@ class CodeGraph:
         # Suggested allowed_paths: original targets + all impacted production files + all impacted test files
         suggested_allowed = sorted(list(matched_files | set(production_files) | set(test_files)))
 
+        # Surface active OKF / repo documentation impacted by matched files or 1-hop dependents
+        self.index_docs()
+        doc_scope_files = matched_files | direct_dependents | {
+            c_file
+            for caller in impacted_callers
+            if (c_file := self.qualified_symbol_to_file.get(caller) or self.symbol_to_file.get(caller))
+        }
+        impacted_docs = sorted(
+            {
+                doc_path
+                for f in doc_scope_files
+                for doc_path in self.reverse_doc_deps.get(f, set())
+            }
+        )
+
         summary = (
             f"目标路径包含 {len(matched_files)} 个核心文件与 {len(matched_symbols)} 个符号；"
             f"AST 分析共检测到 {len(production_files)} 个关联生产文件与 {len(test_files)} 个受影响测试套件，"
@@ -929,9 +1096,209 @@ class CodeGraph:
             impacted_test_files=test_files,
             suggested_allowed_paths=suggested_allowed,
             impacted_callers=sorted(list(impacted_callers)),
+            impacted_docs=impacted_docs,
             summary=summary,
             ambiguous_symbols=ambiguous_symbols,
         )
+
+    def _module_stems(self) -> dict[str, str]:
+        """Map module stems and dotted module names to indexed Python file paths."""
+        stems: dict[str, str] = {}
+        for rel in self.file_index:
+            short_mod, full_mod = self._path_to_module(rel)
+            stems[short_mod] = rel
+            stems[full_mod] = rel
+            stems.setdefault(Path(rel).stem, rel)
+        return stems
+
+    def is_known_owner(self, owner: str) -> bool:
+        """Return True if owner names a known top-level class or Python module in the indexed repo."""
+        if not owner:
+            return False
+        if owner in self.symbol_to_files:
+            return True
+        if owner in self._module_stems():
+            return True
+        return False
+
+    def _class_has_attribute(self, file_rel: str, class_name: str, attr_name: str) -> bool:
+        """Inspect AST of class_name in file_rel for fields/constants (dataclass/Pydantic/class attrs)."""
+        code = self._read_snapshot_source(file_rel)
+        if not code:
+            return False
+        try:
+            tree = ast.parse(code, filename=file_rel)
+        except SyntaxError:
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                for stmt in node.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        if stmt.target.id == attr_name:
+                            return True
+                    elif isinstance(stmt, ast.Assign):
+                        for t in stmt.targets:
+                            if isinstance(t, ast.Name) and t.id == attr_name:
+                                return True
+                    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if stmt.name == attr_name:
+                            return True
+        return False
+
+    def _module_has_attribute(self, file_rel: str, attr_name: str) -> bool:
+        """Inspect top-level AST statements in file_rel for module constants or assignments."""
+        code = self._read_snapshot_source(file_rel)
+        if not code:
+            return False
+        try:
+            tree = ast.parse(code, filename=file_rel)
+        except SyntaxError:
+            return False
+        for stmt in tree.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.target.id == attr_name:
+                    return True
+            elif isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name) and t.id == attr_name:
+                        return True
+        return False
+
+    def resolve_reference(self, ref: str) -> tuple[bool, set[str]]:
+        """Resolve a path, directory prefix, or symbol reference against the indexed repository.
+
+        Returns (found, set_of_indexed_code_files). Non-Python files existing on disk resolve as (True, set()).
+        """
+        raw = ref.strip().replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        if not raw:
+            return False, set()
+
+        no_trail = raw.rstrip("/")
+        if no_trail in self.file_index:
+            return True, {no_trail}
+
+        prefix_matches = {
+            f for f in self.file_index if f == no_trail or f.startswith(f"{no_trail}/")
+        }
+        if prefix_matches:
+            return True, prefix_matches
+
+        disk_target = (self.repo_root / no_trail).resolve()
+        try:
+            disk_target.relative_to(self.repo_root)
+        except ValueError:
+            disk_target = None  # type: ignore[assignment]
+        if disk_target is not None and disk_target.exists():
+            return True, set()
+
+        if raw in self._qualified_aliases:
+            qual = self._qualified_aliases[raw]
+            return True, {self.qualified_symbol_to_file[qual]}
+
+        if raw in self.symbol_to_files:
+            return True, set(self.symbol_to_files[raw])
+
+        if ":" in raw:
+            mod_part, sym_part = raw.split(":", 1)
+            mod_map = self._module_stems()
+            if mod_part in mod_map:
+                f_rel = mod_map[mod_part]
+                info = self.file_index.get(f_rel)
+                if info and sym_part in info.definitions:
+                    return True, {f_rel}
+                if "." in sym_part:
+                    cls_name, mem = sym_part.split(".", 1)
+                    if self._class_has_attribute(f_rel, cls_name, mem):
+                        return True, {f_rel}
+                if self._module_has_attribute(f_rel, sym_part):
+                    return True, {f_rel}
+            return False, set()
+
+        if "." in raw:
+            parts = raw.split(".")
+            owner, tail = parts[0], ".".join(parts[1:])
+            if owner in self.symbol_to_files:
+                candidate = f"{owner}.{tail}"
+                if candidate in self.symbol_to_files:
+                    return True, set(self.symbol_to_files[candidate])
+                matched_attr_files = {
+                    f_rel
+                    for f_rel in self.symbol_to_files[owner]
+                    if self._class_has_attribute(f_rel, owner, tail)
+                }
+                if matched_attr_files:
+                    return True, matched_attr_files
+            mod_map = self._module_stems()
+            mod_prefix = ".".join(parts[:-1])
+            mem = parts[-1]
+            if mod_prefix in mod_map:
+                f_rel = mod_map[mod_prefix]
+                info = self.file_index.get(f_rel)
+                if info and mem in info.definitions:
+                    return True, {f_rel}
+                if self._module_has_attribute(f_rel, mem):
+                    return True, {f_rel}
+            if len(parts) >= 3:
+                mod2 = ".".join(parts[:-2])
+                cls_sym = f"{parts[-2]}.{parts[-1]}"
+                if mod2 in mod_map:
+                    f_rel = mod_map[mod2]
+                    info = self.file_index.get(f_rel)
+                    if info and cls_sym in info.definitions:
+                        return True, {f_rel}
+                    if self._class_has_attribute(f_rel, parts[-2], parts[-1]):
+                        return True, {f_rel}
+
+        return False, set()
+
+    def index_docs(self) -> dict[str, set[str]]:
+        """Scan active OKF/markdown docs in repo_root and build doc <-> code file edges."""
+        from adk_dev_flow.okf import (
+            RETIRED_DOC_STATUSES,
+            extract_doc_code_anchors,
+            is_doc_consistency_skipped,
+            iter_markdown_files,
+            split_frontmatter,
+        )
+
+        self.doc_to_code_files.clear()
+        self.reverse_doc_deps.clear()
+        for doc_path in iter_markdown_files(self.repo_root):
+            rel_doc = doc_path.relative_to(self.repo_root).as_posix()
+            if is_doc_consistency_skipped(rel_doc):
+                continue
+            try:
+                raw_text = doc_path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            meta, body, fm_err = split_frontmatter(raw_text)
+            if fm_err or not isinstance(meta, dict):
+                continue
+            doc_type = str(meta.get("type") or "")
+            if not doc_type or doc_type in ("ReviewVerdict", "AdoptedSpec"):
+                continue
+            status = str(meta.get("status") or "").strip().lower()
+            if status in RETIRED_DOC_STATUSES:
+                continue
+
+            anchors = extract_doc_code_anchors(meta, body, include_body_refs=True)
+            linked_files: set[str] = set()
+            for ref in (
+                anchors["explicit_paths"]
+                + anchors["explicit_symbols"]
+                + anchors["body_paths"]
+                + anchors["body_symbols"]
+            ):
+                found, files = self.resolve_reference(ref)
+                if found:
+                    linked_files.update(files)
+            if linked_files:
+                self.doc_to_code_files[rel_doc] = linked_files
+                for code_f in linked_files:
+                    self.reverse_doc_deps.setdefault(code_f, set()).add(rel_doc)
+        return self.doc_to_code_files
 
     def get_test_generation_context(self, target_paths_or_symbols: list[str]) -> dict[str, Any]:
         """Generate structured context specifically tailored for Test Agents.
@@ -954,13 +1321,9 @@ class CodeGraph:
                 elif norm in self.symbol_to_files:
                     matching = list(self.symbol_to_files[norm])
             for m in matching:
-                p = self.repo_root / m
-                if p.is_file():
-                    try:
-                        code = p.read_text(encoding="utf-8", errors="replace")
-                        target_skeletons[m] = generate_skeleton(code, file_path=m)
-                    except Exception:
-                        pass
+                code = self._read_snapshot_source(m)
+                if code is not None:
+                    target_skeletons[m] = generate_skeleton(code, file_path=m)
 
         caller_skeletons: dict[str, str] = {}
         for caller in report.impacted_callers:
@@ -1239,7 +1602,15 @@ def audit_ast_diff(
                             continue
                         if nxt.startswith("call:subprocess.run@") and abs_line in safe_subprocess_lines:
                             continue
-                        if any(d in nxt for d in ("call:eval", "call:exec", "call:os.system", "call:subprocess")):
+                        callee_name = nxt[5:].split("@", 1)[0] if nxt.startswith("call:") else ""
+                        if callee_name in (
+                            "eval",
+                            "exec",
+                            "builtins.eval",
+                            "builtins.exec",
+                            "os.system",
+                            "os.popen",
+                        ) or callee_name.startswith(("subprocess.",)):
                             report.dangerous_nodes.append(
                                 f"检测到污点变量 `{p}` 流入危险函数 `{nxt}` (line {abs_line})"
                             )
@@ -1317,11 +1688,19 @@ def cli_main(argv: list[str] | None = None) -> int:
         default=".",
         help="Repository root directory (default: current directory).",
     )
+    parser.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="Overlay uncommitted working-tree changes onto the CAS git baseline.",
+    )
     args = parser.parse_args(argv)
 
-    cg = CodeGraph(args.repo_root)
-    cg.index_repo()
-    report = cg.analyze_impact(args.targets)
+    with CodeGraph(args.repo_root) as cg:
+        if args.working_tree:
+            cg.sync_working_tree()
+        else:
+            cg.index_repo()
+        report = cg.analyze_impact(args.targets)
 
     print("=" * 60)
     print("🔍 ADK AST 代码图谱与影响面分析报告")

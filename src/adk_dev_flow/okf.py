@@ -51,6 +51,15 @@ FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
 # Directories pruned when walking a repo for typed documents.
 SKIP_DIR_NAMES = {".git", "__pycache__", "node_modules", ".venv"}
 
+RETIRED_DOC_STATUSES = frozenset({"superseded", "archived", "deprecated", "disabled", "inactive"})
+
+_CODE_PATH_PREFIXES = ("src/", "tests/", "scripts/", "docs/", "mod/")
+_INLINE_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_CODE_FENCE_STRIP_RE = re.compile(r"```[\s\S]*?```")
+_SYMBOL_REF_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|:)[A-Za-z_][A-Za-z0-9_]*)+$"
+)
+
 # Known status domains per type (evidence: producers + corpus). A status
 # outside the domain is a WARNING — legal YAML, suspicious provenance.
 STATUS_DOMAINS: dict[str, set[str]] = {
@@ -77,6 +86,7 @@ class OkfBase(BaseModel):
     type: str
     title: str = Field(min_length=1)
     status: str = Field(min_length=1)
+    code_refs: list[str] = Field(default_factory=list)
 
 
 class DevSpecMeta(OkfBase):
@@ -279,7 +289,7 @@ def split_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str | None
     return meta, text[match.end():], None
 
 
-def _iter_markdown_files(repo_root: Path) -> list[Path]:
+def iter_markdown_files(repo_root: Path) -> list[Path]:
     files: list[Path] = []
     skip_parts = {".git", "__pycache__", "node_modules", ".venv"}
     for path in sorted(repo_root.rglob("*.md")):
@@ -291,6 +301,105 @@ def _iter_markdown_files(repo_root: Path) -> list[Path]:
             continue
         files.append(path)
     return files
+
+
+def _iter_markdown_files(repo_root: Path) -> list[Path]:
+    return iter_markdown_files(repo_root)
+
+
+def is_doc_consistency_skipped(rel_path: str) -> bool:
+    """Return True for generated bundles, templates, or historical audit snapshots."""
+    norm = rel_path.strip().replace("\\", "/")
+    return norm.startswith(
+        (
+            "plugin/",
+            "src/adk_dev_flow/templates/",
+            ".adk/audit/",
+            ".adk/worktrees/",
+            "mod/",
+        )
+    )
+
+
+def _looks_like_path_ref(ref: str) -> bool:
+    if ":" in ref:
+        return False
+    return "/" in ref or ref.endswith((".py", ".md", ".toml", ".json", ".yaml", ".yml", ".html"))
+
+
+def extract_doc_code_anchors(
+    meta: dict[str, Any],
+    body: str,
+    *,
+    include_body_refs: bool = True,
+) -> dict[str, list[str]]:
+    """Extract explicit and inline body code/path anchors from an OKF markdown document."""
+    explicit_paths: list[str] = []
+    explicit_symbols: list[str] = []
+    body_paths: list[str] = []
+    body_symbols: list[str] = []
+
+    raw_code_refs = meta.get("code_refs") or []
+    if isinstance(raw_code_refs, list):
+        for item in raw_code_refs:
+            s = str(item).strip().replace("\\", "/")
+            if not s:
+                continue
+            if _looks_like_path_ref(s):
+                explicit_paths.append(s)
+            else:
+                explicit_symbols.append(s)
+
+    rule_paths: list[str] = []
+    for cand in (meta.get("paths"), (meta.get("match") or {}).get("paths") if isinstance(meta.get("match"), dict) else None):
+        if isinstance(cand, list):
+            rule_paths.extend(str(x).strip().replace("\\", "/") for x in cand)
+    for rp in rule_paths:
+        if not rp or "*" in rp or rp in ("all",):
+            continue
+        clean_rp = rp.rstrip("/")
+        if clean_rp:
+            explicit_paths.append(clean_rp)
+
+    doc_type = str(meta.get("type") or "")
+    if doc_type == "DevSpec":
+        for task in meta.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            for tf in task.get("target_files") or []:
+                s = str(tf).strip().replace("\\", "/")
+                if s:
+                    explicit_paths.append(s)
+            for ts in task.get("target_symbols") or []:
+                s = str(ts).strip()
+                if s:
+                    explicit_symbols.append(s)
+
+    if include_body_refs and body:
+        prose_only = _CODE_FENCE_STRIP_RE.sub("", body)
+        for match in _INLINE_BACKTICK_RE.finditer(prose_only):
+            token = match.group(1).strip()
+            if token.endswith("()"):
+                token = token[:-2]
+            if not token or any(ch in token for ch in "{}<>*?()[]$=,|\\ \t"):
+                continue
+            if "://" in token:
+                continue
+            norm_tok = token.replace("\\", "/")
+            if norm_tok.startswith(_CODE_PATH_PREFIXES) and "/" in norm_tok:
+                body_paths.append(norm_tok.rstrip("/") if norm_tok.endswith("/") else norm_tok)
+                continue
+            if _looks_like_path_ref(norm_tok):
+                continue
+            if _SYMBOL_REF_RE.match(token) and "::" not in token:
+                body_symbols.append(token)
+
+    return {
+        "explicit_paths": list(dict.fromkeys(explicit_paths)),
+        "explicit_symbols": list(dict.fromkeys(explicit_symbols)),
+        "body_paths": list(dict.fromkeys(body_paths)),
+        "body_symbols": list(dict.fromkeys(body_symbols)),
+    }
 
 
 def _is_git_commit(repo_root: Path, sha: str) -> bool:
@@ -379,13 +488,103 @@ def _load_run_ids(db_path: Path) -> set[str] | None:
     return {str(r[0]) for r in rows}
 
 
-def validate_repo(repo_root: Path) -> dict[str, Any]:
+def validate_code_doc_consistency(
+    repo_root: Path,
+    *,
+    code_graph: Any | None = None,
+    issues: list[OkfIssue] | None = None,
+) -> list[OkfIssue]:
+    """Verify via CodeGraph that active OKF doc code_refs and inline symbol/path refs exist in code."""
+    repo_root = Path(repo_root).resolve()
+    out_issues: list[OkfIssue] = issues if issues is not None else []
+    from adk_dev_flow.ast_graph import CodeGraph
+
+    owns_graph = code_graph is None
+    cg = CodeGraph(repo_root) if code_graph is None else code_graph
+    try:
+        if not cg.file_index:
+            cg.index_repo()
+
+        for path in iter_markdown_files(repo_root):
+            rel = path.relative_to(repo_root).as_posix()
+            if is_doc_consistency_skipped(rel):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            meta, body, fm_err = split_frontmatter(text)
+            if fm_err or not isinstance(meta, dict):
+                continue
+            doc_type = str(meta.get("type") or "")
+            if not doc_type or doc_type in ("ReviewVerdict", "AdoptedSpec"):
+                continue
+            status = str(meta.get("status") or "").strip().lower()
+            if status in RETIRED_DOC_STATUSES:
+                continue
+
+            # Explicit frontmatter code_refs MUST resolve (even if doc_type is DevSpec).
+            raw_code_refs = meta.get("code_refs") or []
+            if isinstance(raw_code_refs, list):
+                for ref in raw_code_refs:
+                    ref_s = str(ref).strip()
+                    if not ref_s:
+                        continue
+                    found, _ = cg.resolve_reference(ref_s)
+                    if not found:
+                        out_issues.append(
+                            OkfIssue(
+                                "error",
+                                rel,
+                                f"code_refs 引用了不存在的代码路径或符号: `{ref_s}`",
+                            )
+                        )
+
+            # Skip inline body checks on DevSpec (often describes planned/future files before build).
+            if doc_type == "DevSpec":
+                continue
+
+            anchors = extract_doc_code_anchors(meta, body, include_body_refs=True)
+            for path_ref in anchors["body_paths"]:
+                found, _ = cg.resolve_reference(path_ref)
+                if not found:
+                    out_issues.append(
+                        OkfIssue(
+                            "error",
+                            rel,
+                            f"正文引用了不存在的代码/文档路径: `{path_ref}`",
+                        )
+                    )
+            for sym_ref in anchors["body_symbols"]:
+                if ":" in sym_ref:
+                    owner = sym_ref.split(":", 1)[0].split(".")[-1]
+                else:
+                    parts = sym_ref.split(".")
+                    owner = parts[0]
+                if not cg.is_known_owner(owner):
+                    continue
+                found, _ = cg.resolve_reference(sym_ref)
+                if not found:
+                    out_issues.append(
+                        OkfIssue(
+                            "error",
+                            rel,
+                            f"正文引用了不存在或已失效的代码符号: `{sym_ref}`",
+                        )
+                    )
+    finally:
+        if owns_graph:
+            cg.close()
+    return out_issues
+
+
+def validate_repo(repo_root: Path, *, check_code: bool = False) -> dict[str, Any]:
     """Validate every typed markdown document under repo_root.
 
     Errors: contract violations (missing required keys, internal
-    contradictions, broken cross-references). Warnings: unknown types,
-    unknown status values, extra keys beyond the schema (forward
-    compatibility). Info: optional-frontmatter situations.
+    contradictions, broken cross-references, and dead CodeGraph anchors when check_code=True).
+    Warnings: unknown types, unknown status values, extra keys beyond the schema.
+    Info: optional-frontmatter situations.
     """
     repo_root = Path(repo_root)
     issues: list[OkfIssue] = []
@@ -520,6 +719,9 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
                             f"ADR {target}，但 ADR {target} 的 {back_key} 未回指 {adr_no}",
                         )
                     )
+
+    if check_code:
+        validate_code_doc_consistency(repo_root, issues=issues)
 
     summary = {
         "okf_version": OKF_VERSION,
@@ -660,6 +862,11 @@ def main(argv: list[str] | None = None) -> int:
     p_validate = sub.add_parser("validate", help="校验仓库内全部 OKF 类型化文档")
     p_validate.add_argument("path", nargs="?", default=".", help="仓库根（默认当前目录）")
     p_validate.add_argument("--json", action="store_true", help="输出 JSON")
+    p_validate.add_argument(
+        "--check-code",
+        action="store_true",
+        help="通过 CodeGraph 校对文档中的 code_refs 与正文代码路径/符号引用是否存在",
+    )
 
     p_query = sub.add_parser("query", help="运行查询预设")
     p_query.add_argument("preset", choices=["spec-coverage", "zombie-runs", "adr-superseded", "coverage"])
@@ -674,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "validate":
-        report = validate_repo(Path(args.path))
+        report = validate_repo(Path(args.path), check_code=args.check_code)
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:

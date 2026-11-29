@@ -111,7 +111,7 @@ adk-dev-flow-init . --with-ci
 | `flow_adopt_finalize` | 异步 | 完成收编：记录分支尖端提交为证据，将 `ADOPTED` run 以 CAS 置为 `MR_READY` |
 | `flow_lock_spec` | 异步 | 静态校验并锁定 Pydantic 结构化 Spec 契约与验收测试（包含 AST 影响面推导反馈；`require_tdd_red=False` 时对全部目标 `.py` 文件执行变异测试门禁；后台线程池运行，不阻塞事件循环） |
 | `flow_lock_spec_from_file` | 异步 | **直接读取 OKF Markdown 文件**（`.adk/specs/*.md`）并锁定规约（后台线程池运行） |
-| `flow_analyze_impact` | 异步 | **使用 AST 代码图谱静态分析目标代码影响面（爆炸半径）**，推导关联生产代码、调用方与受影响测试，可提取骨架与推进 `SPEC_DESIGNED` |
+| `flow_analyze_impact` | 异步 | **使用 AST 代码图谱静态分析目标代码影响面（爆炸半径）**，解析相对导入与包导出、输出 `impacted_docs` 受影响文档与测试骨架，支持 `include_working_tree=True` 叠加未提交改动 |
 | `flow_preflight_test` | 异步 | **在隔离临时 Worktree（无 HEAD 时回退加锁主仓）预检验收测试**，支持 `extra_dependencies` 隔离安装依赖，生成 SHA-256 红灯证据并自动落库（拦截假通过与路径越权，同路径串行加锁且重跑后自动作废旧 Step 3 批文） |
 | `flow_pre_critic` | 异步 | **Step 3 前置 AI Critic 双审**：在签字锁定前只读审查设计、影响面与验收测试完整性（绑定 `test_sha256` 与 `spec_digest`），通过后推进至 `PRE_CRITIC_REVIEWED` |
 | `flow_pre_critic_from_file` | 异步 | **Step 3 前置 AI Critic（OKF 文件版）**：直接读取 `.adk/specs/*.md` 执行前置双审，与 `flow_lock_spec_from_file` 配套使用 |

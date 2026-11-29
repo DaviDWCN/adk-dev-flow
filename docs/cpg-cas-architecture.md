@@ -3,7 +3,11 @@ type: ArchitectureDoc
 title: 'CPG (Code Property Graph) 与 CAS 增量同步架构设计'
 status: active
 component: cpg-cas
-date: '2026-11-23'
+date: '2026-11-29'
+code_refs:
+  - src/adk_dev_flow/cpg.py
+  - src/adk_dev_flow/ast_graph.py
+  - src/adk_dev_flow/okf.py
 ---
 
 # CPG (Code Property Graph) 与 CAS 增量同步架构设计
@@ -108,7 +112,8 @@ flowchart TD
 - **后续增量同步**：只要没有提交新的 Git Blob，100% 命中缓存，`parsed_files` 为 0；
 - **单文件变更**：仅针对该变更文件的单个 Blob 进行重新解析，其余文件直接复用。
 - **耗时**：每次同步包含 `git rev-parse` 和 `git ls-tree` 两次子进程调用；实测数字见文末核实记录。
-- **调用方**：`CodeGraph` 默认启用 `CpgStore(.adk/cache/cpg_cache.db)`。`flow_analyze_impact`、`flow_lock_spec` 的影响面反馈与派发上下文构建均调用 `analyze_impact`：在 Git 仓库下优先走 `sync_git()`（未命中仅通过 `git cat-file -p <oid>` 读取提交内容，不读脏工作区），非 Git 仓库回退到 `index_repo()`。
+- **调用方**：`CodeGraph` 默认启用 `CpgStore(.adk/cache/cpg_cache.db)`（当前 `SCHEMA_VERSION = 2`）。`flow_analyze_impact`、`flow_lock_spec` 与上下文构建均通过 `with CodeGraph(root)` 调用 `analyze_impact`：在 Git 仓库下优先走 `sync_git()`（未命中仅通过 `git cat-file -p <oid>` 读取提交内容，且 `get_test_generation_context` 骨架抽取严格对齐当前快照，不读脏工作区；传入 `include_working_tree=True` 时走 `sync_working_tree()` 在 CAS 底座上叠加未提交改动），非 Git 仓库回退到 `index_repo()`。
+- **相对导入与文档双向索引**：`scan_file_cpg` 保留 `ast.ImportFrom.level` 相对路径点号，`_build_dependencies` 解析包内 `.` / `..` 相对导入与 `pkg/__init__.py` 映射；`CodeGraph.index_docs()` 将活跃 OKF 文档的 `code_refs`、`paths` 与正文限定符号挂载进图谱，`ImpactReport.impacted_docs` 随影响面一并返回，并由 `okf.validate_code_doc_consistency` 与 Step 8 确定性门禁校验代码-文档一致性。
 
 ---
 

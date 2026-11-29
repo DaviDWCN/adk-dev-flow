@@ -179,6 +179,32 @@ class TestOkfContract(unittest.TestCase):
         self.assertFalse(spec.spike)
         self.assertTrue(spec.allowed_paths)
 
+    def test_cli_scripts_and_count_match_readme(self) -> None:
+        """Gate G6: pyproject.toml [project.scripts] entries and count match README.md."""
+        import tomllib
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        scripts = sorted(pyproject.get("project", {}).get("scripts", {}).keys())
+        readme = _readme()
+        for cmd in scripts:
+            self.assertIn(f"`{cmd}`", readme, f"CLI `{cmd}` missing from README.md")
+        m = re.search(r"提供\s+(\d+)\s+个\s+CLI\s+命令", readme)
+        self.assertIsNotNone(m, "CLI count statement not found in README.md")
+        self.assertEqual(int(m.group(1)), len(scripts))
+
+    def test_run_statuses_and_code_doc_consistency(self) -> None:
+        """Gate G7: RunStatus vocabulary in core-data-flow.md and CodeGraph<->OKF checks pass."""
+        from typing import get_args
+        from adk_dev_flow.state_store import RunStatus
+
+        cdf = (REPO_ROOT / "docs" / "core-data-flow.md").read_text(encoding="utf-8")
+        for status_name in get_args(RunStatus):
+            self.assertIn(status_name, cdf, f"RunStatus `{status_name}` missing from docs/core-data-flow.md")
+
+        report = validate_repo(REPO_ROOT, check_code=True)
+        self.assertTrue(report["valid"], f"check-code errors: {_errors(report)}")
+        self.assertEqual(report["warnings"], [], f"check-code warnings: {report['warnings']}")
+
     def test_registry_covers_all_known_types(self) -> None:
         expected = {
             "DevSpec", "ReviewVerdict", "EngineeringRule", "KnowledgeIndex",

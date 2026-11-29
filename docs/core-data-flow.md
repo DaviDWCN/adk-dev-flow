@@ -3,7 +3,14 @@ type: ArchitectureDoc
 title: '核心数据流与状态边界全景说明'
 status: active
 component: core-pipeline
-date: '2026-11-28'
+date: '2026-11-29'
+code_refs:
+  - src/adk_dev_flow/mcp_server.py
+  - src/adk_dev_flow/workflow.py
+  - src/adk_dev_flow/state_store.py
+  - src/adk_dev_flow/guard.py
+  - src/adk_dev_flow/enforcement.py
+  - src/adk_dev_flow/okf.py
 ---
 
 # 核心数据流与状态边界全景说明
@@ -69,13 +76,13 @@ flowchart TD
 
 ### 3.1 阶段 A：建单、草拟与契约锁定（Pre-Lock）
 
-1. **`flow_init` (`mcp_server.py`)**：
-   - 在 `.adk/workflow.db` 写入 `status="SPEC_DRAFTING"`、`evidence_type="pipeline"`（此时 `branch=None`），同步 `.adk/active_run.json`。
-   - 尽力安装 `.git/hooks/pre-commit`（L2 登记门禁）。
+1. **`flow_init` & `flow_adopt` / `flow_abort` (`mcp_server.py`)**：
+   - `flow_init` 在 `.adk/workflow.db` 写入 `status="SPEC_DRAFTING"`、`evidence_type="pipeline"`（此时 `branch=None`），同步 `.adk/active_run.json` 并尽力安装 `.git/hooks/pre-commit`（L2 登记门禁）。
+   - `flow_adopt` 写入 `status="ADOPTED"`、`evidence_type="post_hoc"`，完成后由 `flow_adopt_finalize` 置为 `MR_READY`；任何活跃态均可经 `flow_abort` / `flow_abort_all` 终止为 `ABORTED`。
 2. **`flow_analyze_impact` & `flow_preflight_test` & `flow_pre_critic` / `flow_pre_critic_from_file`（Pre-Lock 证据链与 ADK Pre-Lock 子图）**：
-   - `flow_analyze_impact` 通过 `CodeGraph(root)` 计算影响面/骨架，**自动合并写入 `runs.prelock_json`**；若 `run_id` 处于 `SPEC_DRAFTING`，以 CAS 推进至 `SPEC_DESIGNED`。
+   - `flow_analyze_impact` 通过 `with CodeGraph(root)` 计算影响面/骨架（支持 `include_working_tree=True` 叠加未提交草稿），输出并回传 `impacted_docs`，**自动合并写入 `runs.prelock_json`**；若 `run_id` 处于 `SPEC_DRAFTING`，以 CAS 推进至 `SPEC_DESIGNED`（终态 `ABORTED` 等非 Pre-Lock 状态不改写）。
    - `flow_preflight_test` 通过 `run_isolated_tdd_red_preflight` 在**隔离临时 Git Worktree**（仓库尚无 `HEAD` 提交时回退至加锁主仓；支持 `extra_dependencies` 沙盒依赖同步）执行真实红灯预检，计算 `test_sha256` 并写入 `runs.prelock_json`；同时清理陈旧 `pre_critic_report` / `prelock_error` 并允许从 `PRE_CRITIC_REVIEWED` 回退重置为 `TEST_GENERATED`。
-   - `flow_pre_critic` / `flow_pre_critic_from_file`（Step 3）调用只读 `run_pre_critic_review`（`CodeBuddyLlm` + `PreCriticReport` Schema）审查设计、影响面与验收测试完整性，并绑定 `test_sha256` 与 `spec_digest` 写入 `runs.prelock_json`；通过时 CAS 推进至 `PRE_CRITIC_REVIEWED`（`highlight_critic=True`），拒绝则拦截锁定。上述 3 步亦可通过 ADK `build_prelock_workflow` / `execute_prelock_workflow` 作为整段 ADK 状态机子图执行，失败时将 `prelock_error` 写入 `prelock_json` 并在返回值包含 `error`，成功则停在 Step 4 HITL 前。
+   - `flow_pre_critic` / `flow_pre_critic_from_file`（Step 3）调用只读 `run_pre_critic_review`（`CodeBuddyLlm` + `PreCriticReport` Schema）审查设计、影响面、`impacted_docs` 与验收测试完整性，并绑定 `test_sha256` 与 `spec_digest` 写入 `runs.prelock_json`；通过时 CAS 推进至 `PRE_CRITIC_REVIEWED`（`highlight_critic=True`），拒绝则拦截锁定。上述 3 步亦可通过 ADK `build_prelock_workflow` / `execute_prelock_workflow` 作为整段 ADK 状态机子图执行，失败时将 `prelock_error` 写入 `prelock_json` 并在返回值包含 `error`，成功则停在 Step 4 HITL 前。
 3. **`flow_lock_spec` / `flow_lock_spec_from_file` (`mcp_server.py`, `models.py`)**：
    - 自动将 `runs.prelock_json` 中的 `impact_analysis`、`red_evidence`、`pre_critic_report` 与 `design_doc` 合并入 `SpecContract`。
    - **防篡改与严格 Pre-Lock 门禁**：若存在 `red_evidence` 或已绑定哈希的 `pre_critic_report`，强制校验锁定测试与 `test_sha256`、`spec_digest` 一致（允许 OKF Markdown 末尾换行规范化）；`ADK_STRICT_PRELOCK=1`（默认）时拒绝跳过 `flow_analyze_impact -> flow_preflight_test -> flow_pre_critic` 的直跳锁定（内部测试可用 `strict_prelock=False`）。
@@ -126,7 +133,7 @@ flowchart TD
 ### 3.5 阶段 E：静态硬门禁、只读 Critic 与交付（`publish_mr_node`）
 
 1. 自动 `git add -A -- . :(exclude).adk/cache` 并提交尚未提交的沙箱改动，随后将 `status` 转入 `REVIEWING`。
-2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；内部异常严格 fail-closed 置 `ESCALATED`。
+2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；若变更含 `.py`/`.md`，同步运行 `validate_code_doc_consistency` 阻断破坏活跃 OKF 文档 `code_refs` 或失效符号引用的交付；内部异常严格 fail-closed 置 `ESCALATED`。
 3. 审查裁决优先级（Step 8 纯确定性，不再调用 AI Critic）：若测试桩注入了 `node_input` 中的 `approved` 结果则先过 `enforce_deterministic_verdict_guard`；否则若存在 `ast_findings` 直接由 AST+DFG+Symbol 硬门禁一票否决；否则确定性签发 `approved=True`（AI Critic 已专职前移至 Step 3 `flow_pre_critic`）。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
 5. **发布前安全不变量**：在检查 `if not verdict.approved` 通过前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。
@@ -145,5 +152,5 @@ flowchart TD
 
 当前仍保留的边界：
 1. **已核实小边界**：
-   - `enforcement.py` / `enforce_flow.py` 拦截提示语写的参数名为 `flow_adopt(issue=..., branch=...)`，而 MCP 工具实际签名参数名为 `issue_iid`（`mcp_server.py:1521`）。
+   - `enforcement.py` / `enforce_flow.py` 拦截提示语写的参数名为 `flow_adopt(issue=..., branch=...)`，而 MCP 工具 `FlowService.flow_adopt` 实际签名参数名为 `issue_iid`。
    - `ADK_PYTHON` 仅用于 `mutation.py` 变异沙箱，不作用于 `verify_python_node` 与 `flow_preflight_test`。

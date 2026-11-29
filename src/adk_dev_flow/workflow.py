@@ -432,6 +432,8 @@ async def run_pre_critic_review(
         for t in spec.tasks
     )
     impact_str = json.dumps(impact_analysis or {}, ensure_ascii=False)[:3000]
+    impacted_docs = (impact_analysis or {}).get("impacted_docs") or []
+    docs_str = ", ".join(str(d) for d in impacted_docs) if impacted_docs else "（无直接关联文档）"
     red_str = json.dumps(red_evidence or {}, ensure_ascii=False)[:1500]
     prompt = (
         f"请执行 Pre-Lock Step 3（设计与验收测试双审），判断契约是否完整且不可被工兵投机作弊：\n"
@@ -441,6 +443,7 @@ async def run_pre_critic_review(
         f"- Spec 摘要: {spec.summary}\n"
         f"- 设计方案 (design_doc):\n{spec.design_doc or '（未提供）'}\n\n"
         f"- 允许修改白名单: {spec.allowed_paths}\n"
+        f"- 受影响 OKF/架构文档 (impacted_docs): {docs_str}\n"
         f"- 原子任务清单:\n{tasks_md}\n\n"
         f"- AST 影响面分析:\n{impact_str}\n\n"
         f"- 锁定的验收测试 (`{spec.acceptance_test_path}`):\n```python\n{spec.acceptance_test_code}\n```\n\n"
@@ -1767,7 +1770,10 @@ def build_dev_workflow(
         diff_base = str(run.get("locked_test_commit_sha") or base_sha)
 
         # 1. 自动提交工兵在沙箱内的改动（如果尚未提交），排除 .adk/cache 运行时缓存
-        status_res = await _git(["status", "--porcelain"], worktree)
+        status_res = await _git(
+            ["status", "--porcelain", "--", ".", ":(exclude).adk/cache"],
+            worktree,
+        )
         if status_res.returncode == 0 and status_res.stdout.strip():
             add_res = await _git(["add", "-A", "--", ".", ":(exclude).adk/cache"], worktree)
             if add_res.returncode != 0:
@@ -1780,17 +1786,22 @@ def build_dev_workflow(
                     last_error_log=err_msg,
                 )
                 return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
-            commit_res = await _git(["commit", "-m", f"feat: {spec.title}"], worktree)
-            if commit_res.returncode != 0:
-                err_msg = f"沙箱改动 git commit 失败，拒绝发布空提交: {commit_res.stderr.strip()}"
-                _transition_or_update(
-                    store,
-                    run_id,
-                    expected_statuses=("VERIFYING", "REVIEWING", "RUNNING"),
-                    new_status="ESCALATED",
-                    last_error_log=err_msg,
-                )
-                return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
+            staged_res = await _git(["diff", "--cached", "--quiet"], worktree)
+            if staged_res.returncode != 0:
+                commit_res = await _git(["commit", "-m", f"feat: {spec.title}"], worktree)
+                if commit_res.returncode != 0 and "nothing to commit" not in (
+                    commit_res.stdout + commit_res.stderr
+                ).lower():
+                    detail = (commit_res.stderr or commit_res.stdout).strip()
+                    err_msg = f"沙箱改动 git commit 失败，拒绝发布空提交: {detail}"
+                    _transition_or_update(
+                        store,
+                        run_id,
+                        expected_statuses=("VERIFYING", "REVIEWING", "RUNNING"),
+                        new_status="ESCALATED",
+                        last_error_log=err_msg,
+                    )
+                    return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
 
         # 1b. Enter REVIEWING stage (Step 6 Critic highlights while verifying diff + AST invariants)
         _transition_or_update(
@@ -1841,6 +1852,26 @@ def build_dev_workflow(
                         "syntax_ok": True,
                         "has_issues": True,
                     })
+
+                if any(f.endswith((".py", ".md")) for f in changed_files):
+                    from adk_dev_flow.ast_graph import CodeGraph
+                    from adk_dev_flow.okf import validate_code_doc_consistency
+
+                    with CodeGraph(worktree) as doc_cg:
+                        doc_cg.sync_git()
+                        doc_issues = validate_code_doc_consistency(worktree, code_graph=doc_cg)
+                    doc_errors = [
+                        f"{issue.path}: {issue.message}"
+                        for issue in doc_issues
+                        if issue.level == "error"
+                    ]
+                    if doc_errors:
+                        ast_findings.append({
+                            "file_path": "docs/code-doc-consistency",
+                            "breaking_issues": doc_errors,
+                            "syntax_ok": True,
+                            "has_issues": True,
+                        })
                 verification_state["ast_findings"] = ast_findings
             except Exception as exc:
                 # Fail-closed: 审计器内部错误（解析/审计/IO 异常）绝不允许静默吞掉后放行，
