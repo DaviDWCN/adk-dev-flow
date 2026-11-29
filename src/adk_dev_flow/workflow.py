@@ -1770,13 +1770,26 @@ def build_dev_workflow(
         base_sha = str(run.get("base_sha") or "HEAD~1")
         diff_base = str(run.get("locked_test_commit_sha") or base_sha)
 
-        # 1. 自动提交工兵在沙箱内的改动（如果尚未提交），排除 .adk/cache 运行时缓存
+        # 1. 自动提交工兵在沙箱内的改动（如果尚未提交），显式排除 .adk/cache 等临时运行时产物，
+        # 避免 `git add -A -- . :(exclude).adk/cache` 在 .adk/ 已被 .gitignore 忽略时触发 Git 报错
         status_res = await _git(
-            ["status", "--porcelain", "--", ".", ":(exclude).adk/cache"],
+            ["status", "--porcelain", "-uall"],
             worktree,
         )
+        paths_to_stage: list[str] = []
         if status_res.returncode == 0 and status_res.stdout.strip():
-            add_res = await _git(["add", "-A", "--", ".", ":(exclude).adk/cache"], worktree)
+            raw_paths = _parse_porcelain_paths(status_res.stdout)
+            seen_stage: set[str] = set()
+            for raw_p in raw_paths:
+                norm_p = strip_dot_slash(raw_p)
+                if not norm_p or _is_ephemeral_runtime_artifact(norm_p):
+                    continue
+                if norm_p not in seen_stage:
+                    seen_stage.add(norm_p)
+                    paths_to_stage.append(norm_p)
+
+        if paths_to_stage:
+            add_res = await _git(["add", "-A", "--", *paths_to_stage], worktree)
             if add_res.returncode != 0:
                 err_msg = f"沙箱改动 git add 失败，拒绝发布空提交: {add_res.stderr.strip()}"
                 _transition_or_update(

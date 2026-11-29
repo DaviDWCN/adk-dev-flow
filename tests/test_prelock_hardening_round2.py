@@ -275,3 +275,40 @@ class TestPreLockAndDeliveryHardeningRound2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2["status"], "MR_READY")
         self.assertNotIn("独立 Critic", ok_forge.mr_calls[0]["description"])
         self.assertNotIn("ADK Critic", ok_forge.note_calls[0][1])
+
+    async def test_publish_mr_stages_changes_when_dot_adk_is_gitignored(self) -> None:
+        """publish_mr_node must not fail git add when .adk/ is gitignored and .adk/cache exists."""
+        (self.repo / ".gitignore").write_text(".adk/\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore")
+        _git(self.repo, "commit", "-m", "chore: ignore .adk")
+
+        run_id = "gitignore-adk-01"
+        self.store.create_run(run_id, issue_iid=22)
+        spec = SpecContract(
+            issue_iid=22,
+            title="Worktree cache with gitignored .adk",
+            summary="Auto stage modified file cleanly",
+            allowed_paths=["src/mypkg/"],
+            acceptance_test_path="tests/test_solve.py",
+            acceptance_test_code="def test_solve():\n    assert True\n",
+            require_tdd_red=False,
+            require_mutation_gate=False,
+            tasks=[AtomicTask(id="T1", title="Solve", description="Edit", target_files=["src/mypkg/__init__.py"])],
+        )
+        self.store.update_run(run_id, status="SPEC_LOCKED", spec_json=spec.model_dump_json())
+
+        ok_forge = _FailingMrAfterPushForge(fail_mr=False)
+        wf = build_dev_workflow(self.repo, self.store, ok_forge, run_id=run_id)
+        prep_node = _extract_node(wf, "prepare_worktree_node")
+        publish_node = _extract_node(wf, "publish_mr_node")
+        prep_out = await prep_node(json.dumps({"spec": spec.model_dump()}))
+
+        wt = Path(prep_out["worktree"])
+        (wt / ".adk" / "cache").mkdir(parents=True, exist_ok=True)
+        (wt / ".adk" / "cache" / "marker.txt").write_text("cached\n", encoding="utf-8")
+        (wt / "src" / "mypkg" / "__init__.py").write_text("def solve(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        self.store.update_run(run_id, status="VERIFYING")
+
+        res = await publish_node(prep_out)
+        self.assertEqual(res["status"], "MR_READY", res)
+        self.assertNotIn("marker.txt", _git(wt, "show", "--stat", "--oneline", "HEAD"))
