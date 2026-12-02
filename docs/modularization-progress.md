@@ -15,16 +15,17 @@ code_refs:
 
 ## 进行中
 
-### adk-flow-graph (packages/adk-flow-graph) — 骨架已建立
+### adk-flow-graph (packages/adk-flow-graph) — 实现已迁移
 
 **接口契约**（`protocols.py`）：
-- `CodeGraphProtocol`：`analyze_impact` / `get_upstream_skeletons` / `sync_git` / `close`
-- `audit_ast_diff` 函数签名已声明
+- `CodeGraphProtocol`：`analyze_impact` / `get_upstream_skeletons` / `sync_git` / `close`（返回类型为 `ImpactReport`）
+- `audit_ast_diff` 已有真实实现
 
 **当前状态**：
-- 包结构、Protocol、README 已就绪。
-- 具体实现仍在主包 `src/adk_dev_flow/ast_graph.py` 与 `cpg.py`，下一步迁移。
-- 无对 `adk-flow-core` 的依赖。
+- `CodeGraph`、`ImpactReport`、`AstDiffReport`、`audit_ast_diff`、CPG、resource graph 已迁入本包。
+- 主包 `src/adk_dev_flow/ast_graph.py`、`cpg.py`、`resource_graph.py` 改为薄重新导出。
+- 无对 `adk-flow-core` 的硬依赖。
+- 已添加基础测试（危险调用检测、语法错误、Protocol isinstance、analyze_impact）。
 
 ## 已完成
 

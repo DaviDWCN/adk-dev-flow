@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
+from .ast_graph import AstDiffReport, ImpactReport
+
 
 @runtime_checkable
 class CodeGraphProtocol(Protocol):
@@ -28,11 +30,8 @@ class CodeGraphProtocol(Protocol):
         *,
         changed_lines: dict[str, list[tuple[int, int]]] | None = None,
         auto_narrow_from_git: bool = False,
-    ) -> Any:
-        """Compute impacted files, callers, tests, docs, and resources.
-
-        Returns an ImpactReport-like object (concrete type defined by implementation).
-        """
+    ) -> ImpactReport:
+        """Compute impacted files, callers, tests, docs, and resources."""
         ...
 
     def get_upstream_skeletons(
@@ -55,10 +54,12 @@ def audit_ast_diff(
     new_code: str,
     file_path: str = "",
     allowed_dangerous_calls: set[str] | None = None,
-) -> Any:
+) -> AstDiffReport:
     """Pure function: deterministic AST-level semantic audit between two code versions.
 
-    Concrete implementation will be provided by the package.
-    This stub documents the expected signature.
+    Concrete implementation lives in ast_graph.audit_ast_diff.
+    This re-export keeps the Protocol module self-contained for type checkers.
     """
-    raise NotImplementedError("audit_ast_diff is provided by the concrete package")
+    from .ast_graph import audit_ast_diff as _impl
+
+    return _impl(base_code, new_code, file_path, allowed_dangerous_calls)
