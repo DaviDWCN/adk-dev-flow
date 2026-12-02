@@ -139,7 +139,7 @@ flowchart TD
 3. 审查裁决优先级（Step 8 纯确定性，不再调用 AI Critic）：若测试桩注入了 `node_input` 中的 `approved` 结果则先过 `enforce_deterministic_verdict_guard`；否则若存在 `ast_findings` 直接由 AST+DFG+Symbol 硬门禁一票否决；否则确定性签发 `approved=True`（AI Critic 已专职前移至 Step 3 `flow_pre_critic`）。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
 5. **发布前安全不变量**：在检查 `if not verdict.approved` 通过前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。
-6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则从 `attempt_logs` 提取已解决的真实失败日志蒸馏写入 `.adk/knowledge/rules/learned_{run_id[:8]}.md`；记录分支尖端 `head_sha`，当 Forge 启用时推送分支并创建/更新 PR/MR 与评审评论（若推送已成功但创建 PR/MR 抛错，保留 `head_sha` 并置为 `ESCALATED` 提示人工补建），最后 CAS 转入 `MR_READY`（供 `flow_close_issue` 做祖先合入校验）。
+6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则从 `attempt_logs` 提取已解决的真实失败日志蒸馏写入 `.adk/knowledge/rules/learned_{run_id[:8]}.md`（指纹由 `extract_failure_fingerprint` 按「pytest 短摘要行 → E 细节行 → 终止异常行 → 尾部 500 字符」的优先级提取，不受 stderr 末尾 warnings summary 的影响）；记录分支尖端 `head_sha`，当 Forge 启用时推送分支并创建/更新 PR/MR 与评审评论（若推送已成功但创建 PR/MR 抛错，保留 `head_sha` 并置为 `ESCALATED` 提示人工补建），最后 CAS 转入 `MR_READY`（供 `flow_close_issue` 做祖先合入校验）。
 
 ---
 

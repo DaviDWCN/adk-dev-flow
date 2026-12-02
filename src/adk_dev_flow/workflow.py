@@ -755,6 +755,45 @@ async def save_and_commit_spec_in_worktree(
     return False, spec_file
 
 
+_PYTEST_SHORT_SUMMARY_RE = re.compile(r"^(?:FAILED|ERROR) \S")
+_PYTEST_DETAIL_LINE_RE = re.compile(r"^E\s+\S")
+_TERMINAL_EXCEPTION_RE = re.compile(
+    r"^(?:\w+(?:\.\w+)*\.)?[A-Z]\w*(?:Error|Exception|Interrupt|Exit): \S"
+)
+
+
+def extract_failure_fingerprint(log: str, limit: int = 500) -> str:
+    """Pick failure signal lines from a combined command log instead of slicing its tail.
+
+    Selection priority (first layer with a non-empty match wins):
+    1. pytest short-summary lines (``FAILED ...`` / ``ERROR ...``),
+    2. pytest detail lines (``E   ...``),
+    3. terminal exception lines at column 0 (``SomeError: ...``; ``*Warning: ...`` never matches),
+    4. otherwise the tail ``limit``-character slice, identical to the previous behavior.
+    """
+    text = log.strip()
+    if not text:
+        return text
+    if len(text) <= limit:
+        return text
+    for pattern in (_PYTEST_SHORT_SUMMARY_RE, _PYTEST_DETAIL_LINE_RE, _TERMINAL_EXCEPTION_RE):
+        selected = [line.strip() for line in text.split("\n") if pattern.match(line)]
+        if not selected:
+            continue
+        parts: list[str] = []
+        total = 0
+        for line in selected:
+            cost = len(line) + (1 if parts else 0)
+            if total + cost > limit:
+                break
+            parts.append(line)
+            total += cost
+        if not parts:
+            return selected[0][:limit]
+        return "\n".join(parts)
+    return text[-limit:]
+
+
 def distill_knowledge_from_run(
     spec: SpecContract,
     run_id: str,
@@ -789,7 +828,7 @@ def distill_knowledge_from_run(
     ]
 
     if last_error_log.strip():
-        err_snippet = last_error_log.strip()[-500:]
+        err_snippet = extract_failure_fingerprint(last_error_log)
         body.append(f"- **Resolved Failure Fingerprint**:\n```\n{err_snippet}\n```")
 
     if verdict.blocking_issues:
