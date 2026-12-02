@@ -377,6 +377,56 @@ class TestWorkflowDocSyncClosingGaps(unittest.IsolatedAsyncioTestCase):
             locked = self.service.flow_lock_spec(run_id, spec_with_note)
             self.assertEqual(locked.get("status"), "SPEC_LOCKED")
 
+    async def test_step3_prompt_receives_docs_from_skeleton_shaped_impact(self) -> None:
+        """flow_analyze_impact(include_skeletons=True) nests impacted_docs under "impact".
+
+        The dedicated impacted-docs line of the Pre-Critic prompt must list them for that shape too,
+        not only for the flat analyze_impact() report.
+        """
+        captured_prompts: list[str] = []
+
+        async def fake_generate(self_llm, req, stream=False):
+            from google.adk.models.llm_response import LlmResponse
+            from google.genai import types
+
+            captured_prompts.append(req.contents[0].parts[0].text)
+            yield LlmResponse(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text='{"approved": true, "consistency_score": 1.0, "summary": "ok"}')],
+                )
+            )
+
+        run_id = (await self.service.flow_init("Engine feature"))["run_id"]
+        nested = self.service.flow_analyze_impact(
+            ["src/engine/core.py"], include_skeletons=True, run_id=run_id
+        )
+        self.assertIn("impact", nested, "skeleton-shaped payload is nested by construction")
+        self.assertNotIn("impacted_docs", nested)
+        self.assertIn("docs/engine-arch.md", nested["impact"]["impacted_docs"])
+        spec = SpecContract(
+            title="Implement engine math",
+            summary="Return x * 2",
+            design_doc="Compute double in Engine.run.",
+            allowed_paths=["src/engine/"],
+            acceptance_test_path="tests/test_engine.py",
+            acceptance_test_code="from src.engine.core import Engine\ndef test_run():\n    assert Engine().run(3) == 6\n",
+            require_tdd_red=True,
+            require_mutation_gate=False,
+            tasks=[AtomicTask(id="T1", title="Engine", description="Double x", target_files=["src/engine/core.py"])],
+        )
+        with patch.dict(os.environ, {"ADK_WORKER_PROVIDER": ""}, clear=False):
+            with patch("adk_dev_flow.codebuddy_bridge.CodeBuddyLlm.generate_content_async", new=fake_generate):
+                res = await run_pre_critic_review(spec, run_id="r-docs-nested", impact_analysis=nested)
+
+        self.assertTrue(res["approved"])
+        docs_lines = [
+            line for line in captured_prompts[0].splitlines() if line.startswith("- 受影响 OKF/架构文档")
+        ]
+        self.assertEqual(len(docs_lines), 1)
+        self.assertIn("docs/engine-arch.md", docs_lines[0])
+        self.assertNotIn("无直接关联文档", docs_lines[0])
+
     def test_validate_code_doc_consistency_catches_broken_markdown_links(self) -> None:
         """Relative Markdown links [label](path) inside active OKF docs must point to existing files."""
         (self.repo / "docs" / "guide.md").write_text(

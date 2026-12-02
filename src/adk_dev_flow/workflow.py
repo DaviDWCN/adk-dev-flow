@@ -444,7 +444,10 @@ async def run_pre_critic_review(
         for t in spec.tasks
     )
     impact_str = json.dumps(impact_analysis or {}, ensure_ascii=False)[:3000]
-    impacted_docs = (impact_analysis or {}).get("impacted_docs") or []
+    # flow_analyze_impact returns a flat report, or a nested payload under "impact" with skeletons.
+    impacted_docs = (impact_analysis or {}).get("impacted_docs") or (
+        (impact_analysis or {}).get("impact") or {}
+    ).get("impacted_docs") or []
     docs_str = ", ".join(str(d) for d in impacted_docs) if impacted_docs else "（无直接关联文档）"
     red_str = json.dumps(red_evidence or {}, ensure_ascii=False)[:1500]
     prompt = (
