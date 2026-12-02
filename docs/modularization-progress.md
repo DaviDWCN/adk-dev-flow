@@ -13,6 +13,19 @@ code_refs:
 
 # 模块化拆分进度
 
+## 进行中
+
+### adk-flow-graph (packages/adk-flow-graph) — 骨架已建立
+
+**接口契约**（`protocols.py`）：
+- `CodeGraphProtocol`：`analyze_impact` / `get_upstream_skeletons` / `sync_git` / `close`
+- `audit_ast_diff` 函数签名已声明
+
+**当前状态**：
+- 包结构、Protocol、README 已就绪。
+- 具体实现仍在主包 `src/adk_dev_flow/ast_graph.py` 与 `cpg.py`，下一步迁移。
+- 无对 `adk-flow-core` 的依赖。
+
 ## 已完成
 
 ### adk-flow-core (packages/adk-flow-core) — 稳定可用

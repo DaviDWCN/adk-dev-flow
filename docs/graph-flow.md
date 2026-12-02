@@ -155,8 +155,8 @@ def audit_ast_diff(
 
 ## 5. 后续提取建议
 
-1. 创建 `packages/adk-flow-graph/`，迁入 `CodeGraph`、`audit_ast_diff`、CPG 构建与资源图。
-2. 正式声明 `CodeGraphProtocol`。
+1. ~~创建 `packages/adk-flow-graph/`~~ **已完成骨架**（`protocols.py` 已声明 `CodeGraphProtocol`）。
+2. 将 `CodeGraph`、`audit_ast_diff`、CPG 构建与资源图迁入该包。
 3. 主包通过重新导出保持兼容。
 4. 独立 CLI 入口保持 `adk-impact` 可用。
 5. 更新本文档与 `docs/cpg-cas-architecture.md` 中的路径引用。
