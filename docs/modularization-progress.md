@@ -26,6 +26,7 @@ code_refs:
 - 已添加独立单元测试 `tests/test_core.py`（9 项全部通过：CAS、prelock、SpecContract roundtrip、路径校验、Protocol isinstance、helpers）。
 - 已补充 helpers：`ensure_run`、`safe_transition`、`attach_spec`、`load_or_create_store`。
 - Protocol 与实现保持一致，包可单独安装使用（requires-python 暂调为 >=3.10 以兼容当前环境，正式发布可改回 >=3.11）。
+- **接口一致性优化（2026-12-02）**：`SpecContractProtocol` 补全常用字段（target_branch、extra_dependencies、spike、model_dump_json 等）；helpers 类型注解改为 Protocol，降低对具体类的耦合。
 
 **Agent 单独使用方式**：
 1. `pip install -e packages/adk-flow-core`

@@ -90,25 +90,38 @@ class SpecContractProtocol(Protocol):
     """Protocol for a locked specification contract.
 
     An agent uses this to:
-    - read the locked acceptance test and allowed paths
+    - read the locked acceptance test, allowed paths, and task list
     - serialize the contract to OKF Markdown for git storage
     - reconstruct a contract from an OKF file
 
     Concrete implementation is SpecContract (Pydantic).
+    Fields listed here are the stable surface; evidence fields
+    (impact_analysis, red_evidence, etc.) are optional and may be absent.
     """
 
     issue_iid: int | None
     title: str
     summary: str
+    target_branch: str
+    base_branch: str | None
+    branch: str | None
     allowed_paths: list[str]
     acceptance_test_path: str
     acceptance_test_code: str
     require_tdd_red: bool
+    require_mutation_gate: bool
+    extra_dependencies: list[str]
     tasks: list[Any]
     design_doc: str | None
+    doc_sync_note: str | None
+    spike: bool
 
     def to_okf_markdown(self) -> str:
         """Serialize this contract to an OKF Markdown document with YAML frontmatter."""
+        ...
+
+    def model_dump_json(self) -> str:
+        """Return a JSON representation suitable for storing in StateStore.spec_json."""
         ...
 
     @classmethod

@@ -2,6 +2,8 @@
 
 These functions wrap common patterns so an agent does not have to
 repeat boilerplate when working with StateStore and SpecContract.
+
+Type hints use Protocols so callers can depend only on the contracts.
 """
 
 from __future__ import annotations
@@ -9,12 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .models import SpecContract
-from .state_store import StateStore, RunStatus
+from .protocols import SpecContractProtocol, StateStoreProtocol
+from .state_store import RunStatus
 
 
 def ensure_run(
-    store: StateStore,
+    store: StateStoreProtocol,
     run_id: str,
     *,
     issue_iid: int | None = None,
@@ -32,7 +34,7 @@ def ensure_run(
 
 
 def safe_transition(
-    store: StateStore,
+    store: StateStoreProtocol,
     run_id: str,
     expected: list[str] | str,
     new_status: RunStatus,
@@ -53,9 +55,9 @@ def safe_transition(
 
 
 def attach_spec(
-    store: StateStore,
+    store: StateStoreProtocol,
     run_id: str,
-    spec: SpecContract,
+    spec: SpecContractProtocol,
     *,
     lock: bool = False,
 ) -> bool:
@@ -71,10 +73,20 @@ def attach_spec(
             new_status="SPEC_LOCKED",
             **fields,
         )
-    store.update_run(run_id, **fields)
-    return True
+    # Protocol does not declare update_run; concrete StateStore implements it.
+    # Callers using only the Protocol should prefer the lock=True path or
+    # call store methods directly when they hold the concrete type.
+    if hasattr(store, "update_run"):
+        store.update_run(run_id, **fields)  # type: ignore[attr-defined]
+        return True
+    return False
 
 
-def load_or_create_store(repo_root: str | Path) -> StateStore:
-    """Convenience constructor that accepts str or Path."""
+def load_or_create_store(repo_root: str | Path) -> StateStoreProtocol:
+    """Convenience constructor that accepts str or Path.
+
+    Returns the concrete StateStore, which satisfies StateStoreProtocol.
+    """
+    from .state_store import StateStore
+
     return StateStore(Path(repo_root))
