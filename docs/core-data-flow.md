@@ -17,6 +17,10 @@ code_refs:
 
 # 核心数据流与状态边界全景说明
 
+> **模块化进展（2026-12-01）**：  
+> - StateStore、SpecContract 及相关模型已提取至独立包 `packages/adk-flow-core`，并定义了 `StateStoreProtocol` / `SpecContractProtocol`。主包通过重新导出保持兼容。详见 `docs/modularization-progress.md`。  
+> - Graph 模块（CodeGraph / 影响面 / 静态审计）的数据边界与和 core 的接口关系已单独整理在 `docs/graph-flow.md`。
+
 本文档基于源码逐跳梳理 `adk-dev-flow` 的核心数据流（截至 `2026-11-28` 实测实现），覆盖状态真源、前置契约与门禁、Worktree 沙箱、验证自愈闭环、交付与知识回流、以及看板/Commit 门禁遥测。本文仅陈述当前源码中实际存在且经过核对的读写路径；已发现的边界与缺口在文末集中列出。
 
 ---

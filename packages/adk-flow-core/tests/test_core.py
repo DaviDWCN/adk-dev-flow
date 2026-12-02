@@ -1,0 +1,141 @@
+"""Tests for adk-flow-core."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from adk_flow_core import (
+    AtomicTask,
+    SpecContract,
+    StateStore,
+    StateStoreProtocol,
+    is_valid_transition,
+)
+from adk_flow_core.helpers import ensure_run, safe_transition, attach_spec
+
+
+@pytest.fixture
+def tmp_repo(tmp_path: Path) -> Path:
+    return tmp_path
+
+
+def test_create_and_get_run(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    store.create_run("r1", issue_iid=7, status="SPEC_DRAFTING")
+    run = store.get_run("r1")
+    assert run is not None
+    assert run["status"] == "SPEC_DRAFTING"
+    assert run["issue_iid"] == 7
+
+
+def test_cas_transition(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    store.create_run("r1")
+    ok = store.transition_run(
+        "r1",
+        expected_statuses=["SPEC_DRAFTING"],
+        new_status="SPEC_DESIGNED",
+    )
+    assert ok is True
+    assert store.get_run("r1")["status"] == "SPEC_DESIGNED"
+
+    # Wrong expected status fails
+    ok2 = store.transition_run(
+        "r1",
+        expected_statuses=["SPEC_DRAFTING"],
+        new_status="SPEC_LOCKED",
+    )
+    assert ok2 is False
+    assert store.get_run("r1")["status"] == "SPEC_DESIGNED"
+
+
+def test_invalid_transition_matrix(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    store.create_run("r1")
+    with pytest.raises(ValueError):
+        store.transition_run(
+            "r1",
+            expected_statuses=["SPEC_DRAFTING"],
+            new_status="MR_READY",
+            enforce_matrix=True,
+        )
+
+
+def test_is_valid_transition() -> None:
+    assert is_valid_transition("SPEC_DRAFTING", "SPEC_DESIGNED") is True
+    assert is_valid_transition("SPEC_DRAFTING", "MR_READY") is False
+    assert is_valid_transition("SPEC_LOCKED", "SPEC_LOCKED") is True
+
+
+def test_prelock_merge(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    store.create_run("r1")
+    data = store.merge_prelock_data("r1", impact_analysis={"files": ["a.py"]}, red_evidence={"exit_code": 1})
+    assert "impact_analysis" in data
+    again = store.get_prelock_data("r1")
+    assert again["red_evidence"]["exit_code"] == 1
+
+
+def test_spec_contract_roundtrip() -> None:
+    spec = SpecContract(
+        title="test feature",
+        summary="A test",
+        allowed_paths=["src"],
+        acceptance_test_path="tests/test_x.py",
+        acceptance_test_code="def test_ok():\n    assert True\n",
+        tasks=[
+            AtomicTask(
+                id="T1",
+                title="do thing",
+                description="implement",
+                target_files=["src/foo.py"],
+            )
+        ],
+    )
+    md = spec.to_okf_markdown()
+    assert "type: DevSpec" in md
+    loaded = SpecContract.from_okf_markdown(md)
+    assert loaded.title == spec.title
+    assert loaded.acceptance_test_path == "tests/test_x.py"
+
+
+def test_spec_contract_rejects_bad_path() -> None:
+    with pytest.raises(ValueError):
+        SpecContract(
+            title="bad",
+            summary="bad",
+            allowed_paths=["../outside"],
+            acceptance_test_path="tests/t.py",
+            acceptance_test_code="def t():\n    pass\n",
+            tasks=[AtomicTask(id="T1", title="t", description="d", target_files=["src/a.py"])],
+        )
+
+
+def test_helpers_ensure_and_attach(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    run = ensure_run(store, "agent-1", issue_iid=99)
+    assert run["status"] == "SPEC_DRAFTING"
+
+    spec = SpecContract(
+        title="helper test",
+        summary="via helper",
+        allowed_paths=["src"],
+        acceptance_test_path="tests/test_h.py",
+        acceptance_test_code="def test_h():\n    assert 1\n",
+        tasks=[AtomicTask(id="T1", title="t", description="d", target_files=["src/b.py"])],
+    )
+    ok = attach_spec(store, "agent-1", spec, lock=True)
+    assert ok is True
+    updated = store.get_run("agent-1")
+    assert updated["status"] == "SPEC_LOCKED"
+    assert updated["spec_json"] is not None
+    data = json.loads(updated["spec_json"])
+    assert data["title"] == "helper test"
+
+
+def test_protocol_isinstance(tmp_repo: Path) -> None:
+    store = StateStore(tmp_repo)
+    assert isinstance(store, StateStoreProtocol)

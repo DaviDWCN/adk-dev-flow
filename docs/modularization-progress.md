@@ -1,0 +1,58 @@
+---
+type: ArchitectureDoc
+title: '模块化拆分进度'
+status: active
+component: modularization
+date: '2026-12-01'
+code_refs:
+  - packages/adk-flow-core
+  - src/adk_dev_flow/state_store.py
+  - src/adk_dev_flow/models.py
+  - src/adk_dev_flow/__init__.py
+---
+
+# 模块化拆分进度
+
+## 已完成
+
+### adk-flow-core (packages/adk-flow-core) — 稳定可用
+
+**接口契约**（`protocols.py`）：
+- `StateStoreProtocol`：创建 run、CAS 状态转移、读取、prelock 证据合并、attempt 日志、活跃/历史列表
+- `SpecContractProtocol`：规约字段 + `to_okf_markdown` / `from_okf_markdown`
+
+**稳定性与打磨（2026-12-01）**：
+- 已补充 `helpers.py`：`ensure_run`、`safe_transition`、`attach_spec`、`load_or_create_store`。
+- 已添加独立单元测试 `tests/test_core.py`（9 项全部通过：CAS、prelock、SpecContract roundtrip、路径校验、Protocol isinstance、helpers）。
+- 已补充 helpers：`ensure_run`、`safe_transition`、`attach_spec`、`load_or_create_store`。
+- Protocol 与实现保持一致，包可单独安装使用（requires-python 暂调为 >=3.10 以兼容当前环境，正式发布可改回 >=3.11）。
+
+**Agent 单独使用方式**：
+1. `pip install -e packages/adk-flow-core`
+2. `from adk_flow_core import StateStore, SpecContract, StateStoreProtocol`
+3. 直接创建 StateStore(repo_root) 管理状态，或构造 SpecContract 做规约校验与 OKF 序列化。
+4. 推荐 agent 代码只依赖 Protocol，便于后续替换实现。
+
+**兼容性**：
+主包 `adk_dev_flow` 已重新导出核心类型，现有代码无需立即修改导入路径。
+
+## 代码图谱与文档同步说明
+
+- 核心状态与契约已迁移至独立包 `packages/adk-flow-core`。
+- 原 `src/adk_dev_flow/state_store.py` 与 `models.py` 现为薄重新导出层，保证现有导入路径继续工作。
+- 后续 CodeGraph / impact 分析应同时扫描 `packages/` 与 `src/`。
+- `docs/core-data-flow.md` 已添加模块化进展提示。
+- 建议下次执行 CPG 同步或 `adk-dev-flow-impact` 时包含新包路径。
+
+## 文档一致性
+
+- `docs/graph-flow.md`：已补充 Graph 模块数据流、数据边界、与 core 的接口关系，以及建议的 `CodeGraphProtocol`。
+- `docs/core-data-flow.md`：已标注 StateStore / SpecContract 迁移至 `packages/adk-flow-core`。
+- `docs/cpg-cas-architecture.md`：仍描述当前实现细节，提取 graph 包后需同步路径。
+- core 包自身 `README.md` 已包含独立使用说明与 helpers 示例。
+
+## 下一步
+
+1. 提取 `adk-flow-graph`（CodeGraph / AST / impact / audit_ast_diff）
+2. 正式声明 `CodeGraphProtocol`
+3. 同步更新相关文档中的模块路径

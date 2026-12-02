@@ -1,5 +1,17 @@
 """adk-dev-flow: Deterministic AI-assisted Python development workflow."""
 
+# Re-export core contracts for backward compatibility
+from adk_flow_core import (
+    RunStatus,
+    StateStore,
+    SpecContract,
+    StateStoreProtocol,
+    SpecContractProtocol,
+    AtomicTask,
+    PreCriticReport,
+    ReviewVerdict,
+)
+
 from adk_dev_flow.forge_client import (
     BaseGitForge,
     GitHubClient,
@@ -38,4 +50,13 @@ __all__ = [
     "get_git_forge",
     "get_dashboard_html",
     "create_dashboard_app",
+    # Core re-exports
+    "RunStatus",
+    "StateStore",
+    "SpecContract",
+    "StateStoreProtocol",
+    "SpecContractProtocol",
+    "AtomicTask",
+    "PreCriticReport",
+    "ReviewVerdict",
 ]
