@@ -1471,11 +1471,7 @@ def build_dev_workflow(
             err_sig=node_input.get("prev_error_sig"),
             escalation_reason=node_input.get("escalation_reason"),
         )
-        ev = Event(output=node_input)
-        # Installed google.adk Event is pydantic extra="ignore": the ``route``
-        # kwarg is silently dropped, so attach it explicitly for routing checks.
-        object.__setattr__(ev, "route", route)
-        return ev
+        return Event(output=node_input, route=route)
 
     async def execute_worker_node(node_input: dict[str, Any]) -> dict[str, Any]:
         with flow_logging.bind_run(

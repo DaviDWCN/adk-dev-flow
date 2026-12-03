@@ -402,8 +402,9 @@ class TestWorkflowDocSyncClosingGaps(unittest.IsolatedAsyncioTestCase):
             ["src/engine/core.py"], include_skeletons=True, run_id=run_id
         )
         self.assertIn("impact", nested, "skeleton-shaped payload is nested by construction")
-        self.assertNotIn("impacted_docs", nested)
+        self.assertIn("docs/engine-arch.md", nested["impacted_docs"])
         self.assertIn("docs/engine-arch.md", nested["impact"]["impacted_docs"])
+        nested_only = {"impact": nested["impact"], "target_skeletons": nested["target_skeletons"]}
         spec = SpecContract(
             title="Implement engine math",
             summary="Return x * 2",
@@ -417,7 +418,7 @@ class TestWorkflowDocSyncClosingGaps(unittest.IsolatedAsyncioTestCase):
         )
         with patch.dict(os.environ, {"ADK_WORKER_PROVIDER": ""}, clear=False):
             with patch("adk_dev_flow.codebuddy_bridge.CodeBuddyLlm.generate_content_async", new=fake_generate):
-                res = await run_pre_critic_review(spec, run_id="r-docs-nested", impact_analysis=nested)
+                res = await run_pre_critic_review(spec, run_id="r-docs-nested", impact_analysis=nested_only)
 
         self.assertTrue(res["approved"])
         docs_lines = [

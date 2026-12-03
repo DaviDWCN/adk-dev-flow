@@ -99,7 +99,7 @@ async def test_adk_lint_cmd_paths_placeholder_existing_spaced_and_unicode_paths(
             "attempt": 0,
         })
 
-    assert getattr(out, "route", None) == "passed"
+    assert out.actions.route == "passed"
     assert len(captured_placeholders) == 1
     assert captured_placeholders[0] == {
         "paths": 'src/pkg/a.py "src/pkg with space/c.py" src/中文目录/d.py'
@@ -174,7 +174,7 @@ async def test_adk_lint_cmd_empty_targets_without_placeholder_and_failure_route(
             "attempt": 0,
         })
 
-    assert getattr(out_fail, "route", None) == "retry"
+    assert out_fail.actions.route == "retry"
     assert [c for c in captured if c and c[0] == "myruff"][0] == ["myruff", "check", "."]
 
     captured.clear()
@@ -201,7 +201,7 @@ async def test_adk_lint_cmd_empty_targets_without_placeholder_and_failure_route(
             "locked_test_sha256": test_sha,
             "attempt": 0,
         })
-    assert getattr(out_plain, "route", None) == "passed"
+    assert out_plain.actions.route == "passed"
     assert [c for c in captured if c and c[0] == "myruff"][0] == ["myruff", "check", "--no-fix"]
 
 
