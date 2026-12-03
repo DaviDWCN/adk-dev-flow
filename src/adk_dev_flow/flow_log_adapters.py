@@ -9,13 +9,21 @@ mcp_server.py 内实现（本模块只管 ADK）。
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from adk_dev_flow import flow_logging
 
 __all__ = ["FlowLogPlugin", "make_adk_runner"]
 
 _PLUGIN_CLS: type | None = None
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy module-level export so ``FlowLogPlugin`` resolves without importing
+    google.adk at module import time (keeps stubbed-ADK test isolation intact)."""
+    if name == "FlowLogPlugin":
+        return _get_plugin_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _summarize_output(output: Any) -> Any:
@@ -120,3 +128,8 @@ def make_adk_runner(
     plugin = _get_plugin_cls()()
     app = App(name=app_name, root_agent=workflow, plugins=[plugin])
     return Runner(app=app, session_service=session_service)
+
+if TYPE_CHECKING:
+    # Static-only binding so ruff sees the lazy __all__ export (F822); runtime
+    # resolution still goes through __getattr__/_get_plugin_cls lazily.
+    FlowLogPlugin = _get_plugin_cls

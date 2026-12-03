@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+# Windows stdlib signal module has no SIGKILL; the POSIX branch of
+# _terminate_process_tree references it and must stay resolvable at runtime.
+if not hasattr(signal, "SIGKILL"):
+    signal.SIGKILL = 9  # type: ignore[attr-defined]
+
 # Library logs, application configures sinks (issue #14): every subprocess is
 # recorded with argv/duration/exit so "which command ran and why it failed"
 # never has to be reconstructed. No handler attached => INFO calls are no-ops.
@@ -139,6 +144,24 @@ def _assign_process_to_new_job_object(pid: int) -> int | None:
         return None
 
 
+def _run_taskkill_sync(pid: int) -> None:
+    """Blocking taskkill invocation, meant to run in a worker thread (ASYNC221)."""
+    import subprocess as _sync_sp
+
+    kwargs: dict[str, object] = {}
+    try:
+        kwargs.update(no_window_kwargs())
+    except Exception:
+        pass
+    _sync_sp.run(
+        ["taskkill", "/F", "/T", "/PID", str(pid)],
+        stdout=_sync_sp.DEVNULL,
+        stderr=_sync_sp.DEVNULL,
+        timeout=5.0,
+        **kwargs,
+    )
+
+
 async def _terminate_process_tree(proc: asyncio.subprocess.Process, job_handle: int | None = None) -> None:
     """Forcefully terminate a subprocess and its process group to prevent orphan leaks."""
     if proc.returncode is not None:
@@ -148,14 +171,9 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process, job_handle: 
 
     if sys.platform == "win32":
         # 1. First taskkill the process tree while parent PID is registered in OS process table
+        #    (blocking subprocess.run must run off the event loop -> asyncio.to_thread)
         try:
-            import subprocess as _sync_sp
-            _sync_sp.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=_sync_sp.DEVNULL,
-                stderr=_sync_sp.DEVNULL,
-                timeout=5.0,
-            )
+            await asyncio.to_thread(_run_taskkill_sync, proc.pid)
         except Exception:
             pass
 

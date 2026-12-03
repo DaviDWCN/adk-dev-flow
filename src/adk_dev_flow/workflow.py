@@ -26,7 +26,7 @@ from adk_dev_flow.codebuddy_bridge import CodeBuddyLlm, run_codebuddy_worker
 from adk_dev_flow.flow_log_adapters import make_adk_runner
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
 from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relative_path, strip_dot_slash
-from adk_dev_flow.models import PreCriticReport, ReviewVerdict, SpecContract
+from adk_dev_flow.models import AtomicTask, PreCriticReport, ReviewVerdict, SpecContract
 from adk_dev_flow.mutation import evaluate_test_against_mutants
 from adk_dev_flow.providers import get_worker_provider
 from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore
@@ -2335,9 +2335,6 @@ def build_dev_workflow(
             "mr_url": mr_url,
             "review": verdict.model_dump(),
         }
-
-    # Step 8 Delivery node alias for clean naming
-    deliver_mr_node = publish_mr_node
 
     async def escalate_node(node_input: dict[str, Any]) -> dict[str, Any]:
         reason = node_input.get("escalation_reason", "验证失败")

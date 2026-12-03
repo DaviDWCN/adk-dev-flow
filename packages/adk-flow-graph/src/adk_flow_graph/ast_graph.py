@@ -5,6 +5,7 @@ import builtins
 import os
 import re
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -2413,7 +2414,7 @@ def audit_ast_diff(
     base_code: str,
     new_code: str,
     file_path: str = "",
-    allowed_dangerous_calls: set[str] | Sequence[str] | None = None,
+    allowed_dangerous_calls: set[str] | Sequence | None = None,
 ) -> AstDiffReport:
     """Perform deterministic AST-level semantic audit between base code and modified code."""
     # 1. Syntax check on new code
