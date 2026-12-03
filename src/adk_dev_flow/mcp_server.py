@@ -956,6 +956,10 @@ class FlowService:
                     target_paths,
                     auto_narrow_from_git=auto_narrow_from_git,
                 )
+                # 镜像 impact 嵌套字段至顶层，与 include_skeletons=False 返回结构保持一致（issue #22）。
+                if isinstance(result.get("impact"), dict):
+                    for key, value in result["impact"].items():
+                        result.setdefault(key, value)
         else:
             pipe = self._pipeline(root, store)
             try:

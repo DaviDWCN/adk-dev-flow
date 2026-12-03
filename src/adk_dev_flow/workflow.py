@@ -792,6 +792,10 @@ async def save_and_commit_spec_in_worktree(
     rel_path = f".adk/specs/{filename}"
     add_res = await _git(["add", "-f", "--", rel_path], worktree)
     if add_res.returncode == 0:
+        # 无暂存变更时跳过空 commit，避免 publish_mr_node 重入时产生伪报错（issue #22）。
+        diff_res = await _git(["diff", "--cached", "--quiet", "--", rel_path], worktree)
+        if diff_res.returncode == 0:
+            return True, spec_file
         await _git(
             ["commit", "-m", f"docs(spec): append OKF specification for {run_id[:6]}"],
             worktree,
