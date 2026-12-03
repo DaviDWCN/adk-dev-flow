@@ -20,4 +20,4 @@ report = pipe.analyze(["src/app.py"])
 pipe.close()
 ```
 
-`DevPipeline` satisfies `OrchestratorProtocol`. Pass `forge=` or `store=` to replace an implementation.
+`DevPipeline` satisfies `OrchestratorProtocol`. By default the forge is `NullGitForge`, so a subdirectory does not pick up a parent git remote. Pass `forge=` or `detect_forge=True` to talk to GitHub or GitLab. Pass `sandbox_factory=` to replace the worktree audit. An injected graph is left open; `close()` only releases a graph this pipeline created. Use it as a context manager.

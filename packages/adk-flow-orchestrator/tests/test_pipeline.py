@@ -71,3 +71,73 @@ def test_audit_rejects_file_outside_allowlist(tmp_path: Path) -> None:
     assert report.ok is False
     assert any("secret.py" in item for item in report.violations)
     pipe.close()
+
+
+def test_default_forge_ignores_parent_repository(tmp_path: Path) -> None:
+    pipe = DevPipeline(tmp_path)
+    assert isinstance(pipe.forge, NullGitForge)
+    pipe.close()
+
+
+def test_lock_without_run_fails(tmp_path: Path) -> None:
+    pipe = offline_pipeline(tmp_path)
+    assert pipe.lock_spec("missing", _spec()) is False
+    pipe.close()
+
+
+def test_close_does_not_close_injected_graph(tmp_path: Path) -> None:
+    class _Graph:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def analyze_impact(self, targets, **kwargs):
+            from adk_flow_graph import ImpactReport
+
+            return ImpactReport(target_paths=list(targets))
+
+        def close(self) -> None:
+            self.closed = True
+
+    graph = _Graph()
+    pipe = DevPipeline(tmp_path, graph=graph)
+    pipe.analyze(["src/app.py"])
+    pipe.close()
+    assert graph.closed is False
+
+
+def test_context_manager_closes_owned_graph(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "app.py").write_text("def value() -> int:\n    return 1\n", encoding="utf-8")
+    with offline_pipeline(tmp_path) as pipe:
+        pipe.analyze(["src/app.py"])
+        assert pipe.graph is not None
+    assert pipe.graph is None
+
+
+def test_sandbox_factory_is_used(tmp_path: Path) -> None:
+    from adk_flow_sandbox import WorktreeAuditResult
+
+    seen: list[Path] = []
+
+    class _Sandbox:
+        def __init__(self, worktree: Path) -> None:
+            self.worktree = worktree
+
+        async def audit_changes(self, **kwargs):
+            seen.append(self.worktree)
+            return WorktreeAuditResult(ok=True)
+
+    pipe = DevPipeline(tmp_path, sandbox_factory=_Sandbox)
+    report = asyncio.run(
+        pipe.audit_worktree(
+            tmp_path,
+            allowed_paths=["src"],
+            acceptance_test_path="tests/test_ok.py",
+            locked_test_sha256="abc",
+            locked_test_commit_sha="def",
+        )
+    )
+    assert report.ok is True
+    assert seen == [tmp_path]
+    pipe.close()

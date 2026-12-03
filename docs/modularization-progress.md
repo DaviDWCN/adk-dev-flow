@@ -28,6 +28,7 @@ code_refs:
 - 不依赖 Google ADK。完整八步流程仍在主包 `workflow.py`。
 - 主包 `pipeline.py` 重新导出。
 - 数据边界见 `docs/orchestrator-flow.md`。
+- **小优化（2026-12-03）**：默认 forge 为 `NullGitForge`，避免子目录继承父仓库 remote；可注入 `sandbox_factory`；`close()` 不关闭外部传入的 graph；支持上下文管理器。
 
 ### adk-flow-forge (packages/adk-flow-forge)
 

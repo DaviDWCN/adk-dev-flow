@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 from adk_flow_core import SpecContractProtocol
+from adk_flow_forge import GitForgeProtocol
 from adk_flow_graph import ImpactReport
 from adk_flow_sandbox import WorktreeAuditResult
 
@@ -19,6 +20,7 @@ class OrchestratorProtocol(Protocol):
     """What a caller needs to open a run, lock a spec, and check a worktree."""
 
     repo_root: Path
+    forge: GitForgeProtocol
 
     def open_run(self, run_id: str, issue_iid: int | None = None) -> dict[str, Any]:
         """Create the run if missing and return its record."""
