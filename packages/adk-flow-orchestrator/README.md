@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-orchestrator
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-orchestrator
 
 Composes the four independent packages. It does not reimplement them.

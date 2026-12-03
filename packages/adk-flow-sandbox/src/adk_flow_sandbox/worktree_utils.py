@@ -273,6 +273,10 @@ def resolve_tool_command(
     3. `{repo_root}/.venv/bin/{tool}` (critical since git worktrees don't copy gitignored .venv)
     4. `uv run --project {repo_root} {tool}` if `uv` and `{repo_root}/pyproject.toml` exist
     5. System PATH `{tool}`
+
+    Returns None when every probe misses. Callers that lint treat that as skip.
+    Callers that run pytest must fall back to ``python -m pytest`` instead of
+    spawning a bare tool name that does not exist.
     """
     if env_override is not None:
         trimmed = env_override.strip()
@@ -301,7 +305,7 @@ def resolve_tool_command(
     if sys_bin:
         return [sys_bin, *default_args]
 
-    return [tool_name, *default_args]
+    return None
 
 
 def _find_venv_site_packages(venv_dir: Path) -> list[Path]:

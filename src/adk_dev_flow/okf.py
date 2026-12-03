@@ -15,6 +15,7 @@ from adk_flow_okf.okf import (
     query_spec_coverage,
     query_zombie_runs,
     split_frontmatter,
+    validate_code_doc_consistency,
     validate_repo,
     RETIRED_DOC_STATUSES,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "query_spec_coverage",
     "query_zombie_runs",
     "split_frontmatter",
+    "validate_code_doc_consistency",
     "validate_repo",
 ]
 

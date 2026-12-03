@@ -465,7 +465,12 @@ class TestP2CasResolutionAndP3Hygiene(unittest.TestCase):
     def test_multiline_noqa_branch_def_use_for_loop_and_no_duplicate_import(self) -> None:
         # Duplicate import check
         ast_graph_src = (
-            Path(__file__).resolve().parents[1] / "src" / "adk_dev_flow" / "ast_graph.py"
+            Path(__file__).resolve().parents[1]
+            / "packages"
+            / "adk-flow-graph"
+            / "src"
+            / "adk_flow_graph"
+            / "ast_graph.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(ast_graph_src)
         path_imports = [

@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-sandbox
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-sandbox
 
 Physical sandbox for the adk-dev-flow pipeline: Git worktree audit, path allowlists, and subprocess helpers.

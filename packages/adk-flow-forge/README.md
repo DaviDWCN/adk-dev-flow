@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-forge
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-forge
 
 GitHub and GitLab client for adk-dev-flow. Usable without the pipeline.

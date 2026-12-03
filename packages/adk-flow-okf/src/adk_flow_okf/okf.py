@@ -53,7 +53,7 @@ SKIP_DIR_NAMES = {".git", "__pycache__", "node_modules", ".venv"}
 
 RETIRED_DOC_STATUSES = frozenset({"superseded", "archived", "deprecated", "disabled", "inactive"})
 
-_CODE_PATH_PREFIXES = ("src/", "tests/", "scripts/", "docs/", "mod/")
+_CODE_PATH_PREFIXES = ("src/", "tests/", "scripts/", "docs/", "mod/", "packages/")
 _INLINE_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]+\]\(([^)\n]+)\)")
 _CODE_FENCE_STRIP_RE = re.compile(r"```[\s\S]*?```")

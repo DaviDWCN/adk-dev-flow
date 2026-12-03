@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-core
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-core
 
 Core state management and specification contracts for the adk-dev-flow deterministic AI development workflow.
