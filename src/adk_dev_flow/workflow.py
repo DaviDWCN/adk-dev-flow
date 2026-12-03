@@ -138,6 +138,15 @@ def assemble_diff_blocks(
     return diff_text, diff_truncated, truncated_files
 
 
+# Shared constraint appended to every readonly Critic system_instruction so the
+# model stops emitting (disabled) tool-call tags instead of the JSON verdict.
+_READONLY_TOOL_BAN_NOTICE = (
+    "你没有任何文件读/写或工具调用权限（工具已禁用），"
+    "所有设计与代码/Diff 上下文已完整内联在输入中；"
+    "严禁输出任何工具调用标签（如 `<｜DSML｜`、`<tool_call>` 或函数调用语法），"
+    "必须直接输出符合 Schema 的纯 JSON。"
+)
+
 # Used only when git cannot resolve an author. A configured identity is left alone.
 _FLOW_GIT_IDENTITY = (
     "-c",
@@ -339,6 +348,7 @@ async def run_readonly_critic_review(
             system_instruction=(
                 "你是只读第三方代码审查 Critic，无任何文件写权限。"
                 "请审查变更是否满足 Spec 且无逻辑回退、越权修改或安全隐患。"
+                + _READONLY_TOOL_BAN_NOTICE
             ),
             response_schema=ReviewVerdict,
         ),
@@ -527,6 +537,7 @@ async def run_pre_critic_review(
                 "请严格审查：1) 设计与需求/影响面是否一致；"
                 "2) 验收测试是否充分（能否被返回常量的投机实现欺骗通过、是否覆盖异常/边界情况）；"
                 "3) 白名单路径与任务拆分是否合理。返回结构化 PreCriticReport JSON。"
+                + _READONLY_TOOL_BAN_NOTICE
             ),
             response_schema=PreCriticReport,
         ),

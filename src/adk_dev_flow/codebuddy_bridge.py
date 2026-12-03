@@ -182,6 +182,11 @@ def _unwrap_schema_instance_payload(
 
 
 def _extract_json_substring(text: str) -> str:
+    # Tool-call hallucination (e.g. a fake Read invocation) carries JSON-ish
+    # arguments; slicing them out would parse as JSON and hide the tag, so the
+    # raw text is preserved for the caller's hallucination detection.
+    if _has_tool_call_hallucination(text):
+        return text.strip()
     cleaned = strip_markdown_code_fence(text.strip())
     try:
         json.loads(cleaned)
@@ -266,6 +271,39 @@ def _parse_json_list_env(var_name: str, default: list[str]) -> list[str]:
     except json.JSONDecodeError:
         pass
     return list(default)
+
+
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<\|[^|>]*DSML[^|>]*\|>|<[｜/]*DSML[^>]*>|<tool_call>|</tool_call>|<function_call>|</function_call>",
+    re.IGNORECASE,
+)
+
+
+def _has_tool_call_hallucination(raw_text: str) -> bool:
+    """True when the raw model output contains tool-call tags for disabled tools."""
+    if not raw_text:
+        return False
+    candidates = [raw_text]
+    # CLI may re-serialize the text as JSON with \uXXXX escapes; decode once.
+    try:
+        decoded = json.loads(raw_text)
+    except (TypeError, ValueError):
+        decoded = None
+    else:
+        if isinstance(decoded, str):
+            candidates.append(decoded)
+    return any(_TOOL_CALL_TAG_RE.search(c) is not None for c in candidates)
+
+
+def _unescape_json_text(raw_text: str) -> str | None:
+    r"""Return JSON-unescaped text (\uXXXX decoded), or None when not JSON."""
+    try:
+        decoded = json.loads(raw_text)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(decoded, str):
+        return decoded
+    return json.dumps(decoded, ensure_ascii=False)
 
 
 def _use_stdin_prompt() -> bool:
@@ -401,20 +439,45 @@ class CodeBuddyLlm(BaseLlm):
 
             text = _extract_json_substring(res.stdout) if has_schema else res.stdout
             parse_ok = True
+            tool_call_hallucination = False
             if has_schema:
                 try:
                     parsed_obj = json.loads(text)
                     unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
                     if unwrapped_obj is not parsed_obj:
                         text = json.dumps(unwrapped_obj, ensure_ascii=False)
-                except (TypeError, ValueError):
+                    # A bare tool-call payload (e.g. {"name": "Read", ...}) parses as
+                    # JSON but is not a schema instance: treat as hallucination.
+                    expected = (
+                        set(json_schema["properties"].keys())
+                        if isinstance(json_schema, dict)
+                        and isinstance(json_schema.get("properties"), dict)
+                        else set()
+                    )
+                    if expected and not expected & set(unwrapped_obj.keys()):
+                        raise ValueError("missing schema fields")
+                except (TypeError, ValueError, AttributeError):
                     parse_ok = False
+                    # CLI JSON dumps escape non-ASCII tag characters as \uXXXX,
+                    # so scan the JSON-unescaped variant of the raw stdout too.
+                    unescaped_stdout = _unescape_json_text(res.stdout)
+                    tool_call_hallucination = _has_tool_call_hallucination(
+                        res.stdout or text
+                    ) or (
+                        unescaped_stdout is not None
+                        and _has_tool_call_hallucination(unescaped_stdout)
+                    )
+                    if tool_call_hallucination:
+                        issue = (
+                            "检测到工具调用幻觉（tool_call_hallucination），"
+                            f"模型尝试调用已禁用工具: {text[:200]}"
+                        )
+                    else:
+                        issue = f"模型未按 JSON Schema 格式输出有效 JSON 结论: {text[:200]}"
                     text = json.dumps(
                         {
                             "approved": False,
-                            "blocking_issues": [
-                                f"模型未按 JSON Schema 格式输出有效 JSON 结论: {text[:200]}"
-                            ],
+                            "blocking_issues": [issue],
                             "summary": text[:400] or "Critic 输出无法解析为 JSON",
                         },
                         ensure_ascii=False,
@@ -425,6 +488,7 @@ class CodeBuddyLlm(BaseLlm):
                 "critic.call",
                 outcome="ok",
                 parse_ok=parse_ok,
+                tool_call_hallucination=tool_call_hallucination,
                 duration_ms=(time.perf_counter() - started) * 1000,
                 returncode=0,
                 response_artifact=response_artifact or None,
