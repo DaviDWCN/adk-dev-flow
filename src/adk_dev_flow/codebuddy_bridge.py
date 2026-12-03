@@ -279,22 +279,6 @@ _TOOL_CALL_TAG_RE = re.compile(
 )
 
 
-def _has_tool_call_hallucination(raw_text: str) -> bool:
-    """True when the raw model output contains tool-call tags for disabled tools."""
-    if not raw_text:
-        return False
-    candidates = [raw_text]
-    # CLI may re-serialize the text as JSON with \uXXXX escapes; decode once.
-    try:
-        decoded = json.loads(raw_text)
-    except (TypeError, ValueError):
-        decoded = None
-    else:
-        if isinstance(decoded, str):
-            candidates.append(decoded)
-    return any(_TOOL_CALL_TAG_RE.search(c) is not None for c in candidates)
-
-
 def _unescape_json_text(raw_text: str) -> str | None:
     r"""Return JSON-unescaped text (\uXXXX decoded), or None when not JSON."""
     try:
@@ -304,6 +288,17 @@ def _unescape_json_text(raw_text: str) -> str | None:
     if isinstance(decoded, str):
         return decoded
     return json.dumps(decoded, ensure_ascii=False)
+
+
+def _has_tool_call_hallucination(raw_text: str) -> bool:
+    """True when the raw model output contains tool-call tags for disabled tools."""
+    if not raw_text:
+        return False
+    candidates = [raw_text]
+    unescaped = _unescape_json_text(raw_text)
+    if unescaped is not None:
+        candidates.append(unescaped)
+    return any(_TOOL_CALL_TAG_RE.search(c) is not None for c in candidates)
 
 
 def _use_stdin_prompt() -> bool:
@@ -437,7 +432,7 @@ class CodeBuddyLlm(BaseLlm):
                     f"CodeBuddyLlm 调用失败 (exit={res.returncode}): {res.stderr[:1000]}"
                 )
 
-            text = _extract_json_substring(res.stdout) if has_schema else res.stdout
+            text = extract_cli_text(res.stdout) if has_schema else res.stdout
             parse_ok = True
             tool_call_hallucination = False
             if has_schema:
@@ -446,27 +441,11 @@ class CodeBuddyLlm(BaseLlm):
                     unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
                     if unwrapped_obj is not parsed_obj:
                         text = json.dumps(unwrapped_obj, ensure_ascii=False)
-                    # A bare tool-call payload (e.g. {"name": "Read", ...}) parses as
-                    # JSON but is not a schema instance: treat as hallucination.
-                    expected = (
-                        set(json_schema["properties"].keys())
-                        if isinstance(json_schema, dict)
-                        and isinstance(json_schema.get("properties"), dict)
-                        else set()
-                    )
-                    if expected and not expected & set(unwrapped_obj.keys()):
-                        raise ValueError("missing schema fields")
-                except (TypeError, ValueError, AttributeError):
+                except (TypeError, ValueError):
                     parse_ok = False
-                    # CLI JSON dumps escape non-ASCII tag characters as \uXXXX,
-                    # so scan the JSON-unescaped variant of the raw stdout too.
-                    unescaped_stdout = _unescape_json_text(res.stdout)
                     tool_call_hallucination = _has_tool_call_hallucination(
                         res.stdout or text
-                    ) or (
-                        unescaped_stdout is not None
-                        and _has_tool_call_hallucination(unescaped_stdout)
-                    )
+                    ) or _has_tool_call_hallucination(text)
                     if tool_call_hallucination:
                         issue = (
                             "检测到工具调用幻觉（tool_call_hallucination），"

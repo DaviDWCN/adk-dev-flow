@@ -12,9 +12,11 @@ from google.genai import types
 
 
 @pytest.mark.asyncio
-async def test_pre_critic_and_readonly_critic_instructions_forbid_tool_calls(tmp_path: Path):
+async def test_pre_critic_and_readonly_critic_instructions_forbid_tool_calls(tmp_path: Path, monkeypatch):
     from adk_dev_flow.models import AtomicTask, PreCriticReport, ReviewVerdict, SpecContract
     import adk_dev_flow.workflow as wf_mod
+
+    monkeypatch.setenv("ADK_WORKER_PROVIDER", "codebuddy")
 
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
