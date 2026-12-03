@@ -1,11 +1,30 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence
+
+# Library logs, application configures sinks (issue #14): transitions are the
+# audit trail no other record keeps. With no handler attached these calls are
+# no-ops at INFO, so package tests and offline tools stay silent.
+logger = logging.getLogger("adk_flow.core.state_store")
+
+
+def _caller_name() -> str:
+    """Nearest frame outside this module — answers "who moved the status"."""
+    try:
+        stack = traceback.extract_stack(limit=10)
+        for frame in reversed(stack[:-1]):
+            if not frame.filename.replace("\\", "/").endswith("state_store.py"):
+                return frame.name
+    except Exception:
+        pass
+    return "?"
 
 RunStatus = Literal[
     "SPEC_DRAFTING",
@@ -266,12 +285,17 @@ class StateStore:
         self._validate_fields(fields)
         requested_status = fields.get("status")
         stored_status: str | None = None
+        prev_status: str | None = None
         with self._connect() as conn:
             if requested_status is None:
                 cols = ", ".join(f"{k} = ?" for k in fields)
                 vals = list(fields.values()) + [run_id]
                 conn.execute(f"UPDATE runs SET {cols} WHERE run_id = ?", vals)
             else:
+                prev_row = conn.execute(
+                    "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                prev_status = str(prev_row["status"]) if prev_row is not None else None
                 # One statement, so a commit that lands ABORTED or MR_READY
                 # between a read and this write cannot be overwritten.
                 closed = tuple(sorted(CLOSED_STATUSES))
@@ -290,6 +314,25 @@ class StateStore:
                     params,
                 ).fetchone()
                 stored_status = str(row["status"]) if row is not None else None
+        if requested_status is not None:
+            cas_ok = stored_status == requested_status
+            logger.log(
+                logging.INFO if cas_ok else logging.WARNING,
+                "status.transition",
+                extra={
+                    "data": {
+                        "run_id": run_id,
+                        "from_status": prev_status,
+                        "to_status": stored_status,
+                        "requested_status": requested_status,
+                        "expected_statuses": None,
+                        "enforce_matrix": False,
+                        "cas_ok": cas_ok,
+                        "fields": sorted(k for k in fields if k != "status"),
+                        "caller": _caller_name(),
+                    }
+                },
+            )
         if requested_status is not None and stored_status == requested_status:
             self._sync_active_marker()
 
@@ -319,12 +362,33 @@ class StateStore:
         vals = list(update_fields.values()) + [run_id, *expected_statuses]
 
         with self._connect() as conn:
+            prev_row = conn.execute(
+                "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            prev_status = str(prev_row["status"]) if prev_row is not None else None
             cur = conn.execute(
                 f"UPDATE runs SET {set_clause} WHERE run_id = ? AND status IN ({in_clause})",
                 vals,
             )
             updated = cur.rowcount > 0
 
+        logger.log(
+            logging.INFO if updated else logging.WARNING,
+            "status.transition",
+            extra={
+                "data": {
+                    "run_id": run_id,
+                    "from_status": prev_status,
+                    "to_status": new_status if updated else None,
+                    "requested_status": new_status,
+                    "expected_statuses": list(expected_statuses),
+                    "enforce_matrix": enforce_matrix,
+                    "cas_ok": updated,
+                    "fields": sorted(fields.keys()),
+                    "caller": _caller_name(),
+                }
+            },
+        )
         if updated:
             self._sync_active_marker()
         return updated

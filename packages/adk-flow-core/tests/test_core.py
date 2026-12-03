@@ -228,3 +228,62 @@ def test_update_run_keeps_abort_committed_while_its_write_waits(tmp_repo: Path) 
     row = store.get_run("race")
     assert row["status"] == "ABORTED"
     assert row["last_error_log"] == "late writer"
+
+
+# --- status.transition logging (issue #14) ---------------------------------
+
+
+def test_transition_logs_cas_ok_with_caller(tmp_path: Path, caplog) -> None:
+    import logging
+
+    store = StateStore(tmp_path)
+    store.create_run("log1")
+    with caplog.at_level(logging.INFO, logger="adk_flow.core.state_store"):
+        ok = store.transition_run(
+            "log1", expected_statuses=("SPEC_DRAFTING",), new_status="SPEC_LOCKED"
+        )
+    assert ok is True
+    data = caplog.records[-1].__dict__["data"]
+    assert data["from_status"] == "SPEC_DRAFTING"
+    assert data["to_status"] == "SPEC_LOCKED"
+    assert data["cas_ok"] is True
+    assert data["enforce_matrix"] is False
+    assert data["caller"] != "?"
+
+
+def test_cas_miss_logs_warning(tmp_path: Path, caplog) -> None:
+    import logging
+
+    store = StateStore(tmp_path)
+    store.create_run("log2")
+    store.transition_run("log2", expected_statuses=("SPEC_DRAFTING",), new_status="SPEC_LOCKED")
+    with caplog.at_level(logging.WARNING, logger="adk_flow.core.state_store"):
+        ok = store.transition_run(
+            "log2", expected_statuses=("SPEC_DRAFTING",), new_status="RUNNING"
+        )
+    assert ok is False
+    record = caplog.records[-1]
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["data"]["cas_ok"] is False
+
+
+def test_update_run_status_logged(tmp_path: Path, caplog) -> None:
+    import logging
+
+    store = StateStore(tmp_path)
+    store.create_run("log3")
+    with caplog.at_level(logging.INFO, logger="adk_flow.core.state_store"):
+        store.update_run("log3", status="SPEC_DESIGNED")
+    data = caplog.records[-1].__dict__["data"]
+    assert data["from_status"] == "SPEC_DRAFTING"
+    assert data["to_status"] == "SPEC_DESIGNED"
+
+
+def test_plain_update_run_not_logged(tmp_path: Path, caplog) -> None:
+    import logging
+
+    store = StateStore(tmp_path)
+    store.create_run("log4")
+    with caplog.at_level(logging.INFO, logger="adk_flow.core.state_store"):
+        store.update_run("log4", branch="adk/x")
+    assert caplog.records == []

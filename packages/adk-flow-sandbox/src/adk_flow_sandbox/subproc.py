@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+
+# Library logs, application configures sinks (issue #14): every subprocess is
+# recorded with argv/duration/exit so "which command ran and why it failed"
+# never has to be reconstructed. No handler attached => INFO calls are no-ops.
+logger = logging.getLogger("adk_flow.sandbox.subproc")
 
 if sys.platform == "win32":
     import ctypes
@@ -56,6 +63,46 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+
+
+def _env_delta(env: Mapping[str, str] | None) -> dict[str, str] | None:
+    """Keys where the child env differs from the parent's (answers "which venv ran")."""
+    if env is None:
+        return None
+    return {key: value for key, value in env.items() if os.environ.get(key) != value}
+
+
+def _log_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path | str | None,
+    timeout_sec: float,
+    duration_ms: float,
+    result: CommandResult | None,
+    env_delta: dict[str, str] | None,
+    cancelled: bool = False,
+) -> None:
+    level = logging.WARNING if (result is not None and result.timed_out) or cancelled else logging.INFO
+    logger.log(
+        level,
+        "subprocess.end",
+        extra={
+            "data": {
+                "argv": list(cmd),
+                "cwd": str(cwd) if cwd is not None else None,
+                "timeout_sec": timeout_sec,
+                "duration_ms": round(duration_ms, 2),
+                "returncode": None if result is None else result.returncode,
+                "timed_out": False if result is None else result.timed_out,
+                "cancelled": cancelled,
+                "stdout_len": 0 if result is None else len(result.stdout),
+                "stderr_len": 0 if result is None else len(result.stderr),
+                "stdout_tail": None if result is None else result.stdout[-2000:],
+                "stderr_tail": None if result is None else result.stderr[-2000:],
+                "env_delta": env_delta,
+            }
+        },
+    )
 
 
 def _assign_process_to_new_job_object(pid: int) -> int | None:
@@ -158,6 +205,7 @@ def run_subprocess_sync(
     """Synchronous subprocess helper with Windows console suppression."""
     import subprocess as _sync_sp
 
+    started = time.perf_counter()
     try:
         proc = _sync_sp.run(  # noqa: adk-ast
             cmd,
@@ -169,19 +217,31 @@ def run_subprocess_sync(
             timeout=timeout_sec,
             **no_window_kwargs(),
         )
-        return CommandResult(
+        result = CommandResult(
             returncode=proc.returncode,
             stdout=proc.stdout or "",
             stderr=proc.stderr or "",
             timed_out=False,
         )
+        _log_subprocess(
+            cmd, cwd=cwd, timeout_sec=timeout_sec,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            result=result, env_delta=_env_delta(env),
+        )
+        return result
     except _sync_sp.TimeoutExpired:
-        return CommandResult(
+        result = CommandResult(
             returncode=-1,
             stdout="",
             stderr=f"Command timed out after {timeout_sec}s: {' '.join(cmd[:4])}",
             timed_out=True,
         )
+        _log_subprocess(
+            cmd, cwd=cwd, timeout_sec=timeout_sec,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            result=result, env_delta=_env_delta(env),
+        )
+        return result
 
 
 async def run_subprocess_safe(
@@ -209,6 +269,7 @@ async def run_subprocess_safe(
     proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)  # type: ignore[arg-type]
     job_handle = _assign_process_to_new_job_object(proc.pid) if sys.platform == "win32" else None
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    started = time.perf_counter()
 
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
@@ -217,20 +278,37 @@ async def run_subprocess_safe(
         )
         if job_handle and sys.platform == "win32":
             ctypes.windll.kernel32.CloseHandle(job_handle)
-        return CommandResult(
+        result = CommandResult(
             returncode=proc.returncode if proc.returncode is not None else -1,
             stdout=stdout_b.decode("utf-8", errors="replace"),
             stderr=stderr_b.decode("utf-8", errors="replace"),
             timed_out=False,
         )
+        _log_subprocess(
+            cmd, cwd=cwd, timeout_sec=timeout_sec,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            result=result, env_delta=_env_delta(env),
+        )
+        return result
     except asyncio.TimeoutError:
         await _terminate_process_tree(proc, job_handle)
-        return CommandResult(
+        result = CommandResult(
             returncode=-1,
             stdout="",
             stderr=f"Command timed out after {timeout_sec}s: {' '.join(cmd[:4])}",
             timed_out=True,
         )
+        _log_subprocess(
+            cmd, cwd=cwd, timeout_sec=timeout_sec,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            result=result, env_delta=_env_delta(env),
+        )
+        return result
     except asyncio.CancelledError:
         await _terminate_process_tree(proc, job_handle)
+        _log_subprocess(
+            cmd, cwd=cwd, timeout_sec=timeout_sec,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            result=None, env_delta=_env_delta(env), cancelled=True,
+        )
         raise

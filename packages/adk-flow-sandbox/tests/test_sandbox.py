@@ -108,3 +108,61 @@ def test_sync_dependencies_noop_when_empty(tmp_path: Path) -> None:
     ok, msg = mgr.sync_dependencies([])
     assert ok is True
     assert msg == ""
+
+
+# --- subprocess.end logging (issue #14) -------------------------------------
+
+
+def test_run_subprocess_safe_logs_record(caplog) -> None:
+    import logging
+    import sys as _sys
+
+    from adk_flow_sandbox.subproc import run_subprocess_safe
+
+    async def call():
+        return await run_subprocess_safe([_sys.executable, "-c", "print('ok')"], timeout_sec=30)
+
+    with caplog.at_level(logging.INFO, logger="adk_flow.sandbox.subproc"):
+        result = asyncio.run(call())
+    assert result.returncode == 0
+    data = caplog.records[-1].__dict__["data"]
+    assert data["returncode"] == 0
+    assert data["timed_out"] is False
+    assert data["cancelled"] is False
+    assert isinstance(data["duration_ms"], float)
+    assert data["argv"][0] == _sys.executable
+
+
+def test_run_subprocess_sync_timeout_warns(caplog) -> None:
+    import logging
+    import sys as _sys
+
+    from adk_flow_sandbox.subproc import run_subprocess_sync
+
+    with caplog.at_level(logging.WARNING, logger="adk_flow.sandbox.subproc"):
+        result = run_subprocess_sync(
+            [_sys.executable, "-c", "import time; time.sleep(3)"], timeout_sec=0.5
+        )
+    assert result.timed_out is True
+    record = caplog.records[-1]
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["data"]["timed_out"] is True
+
+
+def test_env_delta_recorded(caplog) -> None:
+    import logging
+    import os as _os
+    import sys as _sys
+
+    from adk_flow_sandbox.subproc import run_subprocess_safe
+
+    env = dict(_os.environ)
+    env["ADK_FLOW_TEST_PROBE"] = "probe-value"
+
+    async def call():
+        return await run_subprocess_safe([_sys.executable, "-c", "pass"], env=env, timeout_sec=30)
+
+    with caplog.at_level(logging.INFO, logger="adk_flow.sandbox.subproc"):
+        asyncio.run(call())
+    data = caplog.records[-1].__dict__["data"]
+    assert data["env_delta"]["ADK_FLOW_TEST_PROBE"] == "probe-value"
