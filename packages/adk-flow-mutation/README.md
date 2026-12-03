@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-mutation
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-mutation
 
 AST mutation gate used before a spec is locked. It depends on `adk-flow-sandbox` for the test subprocess, not on the workflow.

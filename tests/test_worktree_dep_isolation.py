@@ -81,7 +81,7 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
             repo_root.mkdir()
             wt.mkdir()
 
-            with patch("adk_dev_flow.worktree_utils.run_subprocess_sync") as mock_empty:
+            with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync") as mock_empty:
                 ok_empty, msg_empty = sync_worktree_dependencies_sync(wt, repo_root, [])
             self.assertTrue(ok_empty)
             self.assertEqual(msg_empty, "")
@@ -102,7 +102,7 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                 [""],
             )
             for bad in bad_cases:
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync") as mock_run:
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync") as mock_run:
                     ok, msg = sync_worktree_dependencies_sync(wt, repo_root, bad)
                 self.assertFalse(ok, f"Must reject unsafe extra_deps={bad}")
                 self.assertEqual(mock_run.call_count, 0, f"Must reject {bad} before spawning subprocess")
@@ -121,8 +121,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     self._make_fake_python(Path(cmd[-1]), "python")
                 return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_run):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_run):
                     ok, _msg = sync_worktree_dependencies_sync(wt, repo_root, valid_deps)
 
             self.assertTrue(ok)
@@ -154,8 +154,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                 cmds_branch1.append([str(c) for c in cmd])
                 return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_run_1):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_run_1):
                     ok, _ = sync_worktree_dependencies_sync(wt_with_venv, repo_root, ["redis>=5.0.0"])
             self.assertTrue(ok)
             self.assertEqual(len(cmds_branch1), 1)
@@ -170,8 +170,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     self._make_fake_python(Path(cmd[-1]), "python")
                 return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_run_broken):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_run_broken):
                     ok_broken, _ = sync_worktree_dependencies_sync(wt_broken_venv, repo_root, ["redis>=5.0.0"])
             self.assertTrue(ok_broken)
             broken_cache_venv = str((wt_broken_venv / ".adk" / "cache" / "venv").resolve())
@@ -185,8 +185,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     self._make_fake_python(Path(cmd[-1]), "python")
                 return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_run_3):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_run_3):
                     ok, _ = sync_worktree_dependencies_sync(wt_cache_only, repo_root, ["redis>=5.0.0"])
             self.assertTrue(ok)
             host_venv_str = str((repo_root / ".venv").resolve())
@@ -209,8 +209,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     self._make_fake_python(Path(cmd[-1]), "python")
                 return SimpleNamespace(returncode=0, stdout="ok", stderr="", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value=None):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_no_uv):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value=None):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_no_uv):
                     ok, _ = sync_worktree_dependencies_sync(wt, repo_root, ["redis>=5.0.0"])
             self.assertTrue(ok)
             self.assertEqual(len(cmds_no_uv), 2)
@@ -232,8 +232,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                 calls_venv_fail.append([str(c) for c in cmd])
                 return SimpleNamespace(returncode=2, stdout="", stderr="venv create denied", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_fail_venv):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_fail_venv):
                     ok_vf, msg_vf = sync_worktree_dependencies_sync(wt_venv_fail, repo_root, ["redis>=5.0.0"])
             self.assertFalse(ok_vf)
             self.assertEqual(len(calls_venv_fail), 1)
@@ -249,8 +249,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="", stderr="", timed_out=False)
                 return SimpleNamespace(returncode=1, stdout="", stderr="package not found", timed_out=False)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_fail_install):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_fail_install):
                     ok_if, msg_if = sync_worktree_dependencies_sync(wt_inst_fail, repo_root, ["redis>=5.0.0"])
             self.assertFalse(ok_if)
             self.assertIn("package not found", msg_if)
@@ -265,8 +265,8 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="", stderr="", timed_out=False)
                 return SimpleNamespace(returncode=1, stdout="", stderr="install timed out", timed_out=True)
 
-            with patch("adk_dev_flow.worktree_utils.shutil.which", return_value="uv"):
-                with patch("adk_dev_flow.worktree_utils.run_subprocess_sync", side_effect=fake_timeout_install):
+            with patch("adk_flow_sandbox.worktree_utils.shutil.which", return_value="uv"):
+                with patch("adk_flow_sandbox.worktree_utils.run_subprocess_sync", side_effect=fake_timeout_install):
                     ok_to, msg_to = sync_worktree_dependencies_sync(wt_timeout, repo_root, ["redis>=5.0.0"])
             self.assertFalse(ok_to)
             self.assertTrue(msg_to)

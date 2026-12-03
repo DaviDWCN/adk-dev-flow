@@ -122,7 +122,7 @@ class TestCoreWorkflowFixes(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("adk_dev_flow.workflow.run_subprocess_safe", smart_run),
-            patch("adk_dev_flow.worktree_utils.run_subprocess_safe", smart_run),
+            patch("adk_flow_sandbox.worktree_utils.run_subprocess_safe", smart_run),
         ):
             event = await verify_node(prep_out)
 

@@ -156,6 +156,16 @@ class TestWorktreeUtils(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+            # A name that exists nowhere is absence, not a bare command that will fail to spawn.
+            self.assertIsNone(
+                resolve_tool_command(
+                    "adk-tool-that-does-not-exist",
+                    ["check"],
+                    worktree=worktree,
+                    repo_root=repo_root,
+                )
+            )
+
     async def test_audit_worktree_changes_on_real_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

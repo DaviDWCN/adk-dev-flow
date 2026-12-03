@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-okf
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-okf
 
 Repository-level checks for OKF markdown: schema, cross-references, and optional code-reference checks.

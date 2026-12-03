@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-graph
+status: active
+date: '2026-12-03'
+stage: package
+---
+
 # adk-flow-graph
 
 Code graph, impact analysis, and AST audit for the adk-dev-flow deterministic AI development workflow.

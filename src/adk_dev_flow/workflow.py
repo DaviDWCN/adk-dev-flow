@@ -1600,15 +1600,17 @@ def build_dev_workflow(
                 except OSError as exc:
                     failure_sections.append(f"[lint cmd={' '.join(lint_cmd)} spawn_error]\n{exc}")
 
+            test_override = os.environ.get("ADK_TEST_CMD")
             test_cmd = resolve_tool_command(
                 "pytest",
                 ["-q", spec.acceptance_test_path],
                 worktree=worktree,
                 repo_root=repo_root,
-                env_override=os.environ.get("ADK_TEST_CMD"),
+                env_override=test_override,
                 placeholder_vars={"test_path": spec.acceptance_test_path},
             )
-            if test_cmd is not None:
+            explicit_skip = (test_override or "").strip().lower() in {"skip", "none", "off"}
+            if not explicit_skip:
                 test_cmd = _resolve_pytest_fallback(test_cmd, ["-q", spec.acceptance_test_path])
             if test_cmd is not None:
                 try:

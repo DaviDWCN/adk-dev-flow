@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -125,7 +126,9 @@ PRE_COMMIT_TEMPLATE = """#!/bin/sh
 # Exit 17 = deny (issue branch without a registered run — the deny reason is
 # the hook's stderr and must reach the committer); anything else (including
 # package-not-importable) = fail-open.
-err=$(python -c "import sys; import adk_dev_flow.enforcement as e; sys.exit(e.main())" 2>&1 >/dev/null)
+# {python} is the interpreter that installed the hook, so the gate still runs
+# when `python` is not on PATH.
+err=$({python} -c "import sys; import adk_dev_flow.enforcement as e; sys.exit(e.main())" 2>&1 >/dev/null)
 rc=$?
 if [ "$rc" -eq 17 ]; then
     [ -n "$err" ] && printf '%s\\n' "$err" >&2
@@ -170,7 +173,10 @@ def install_pre_commit_hook(repo_root: Path) -> dict[str, Any]:
         if "adk_dev_flow.enforcement" in content:
             return {"installed": False, "reason": "already installed", "path": str(target)}
         return {"installed": False, "reason": "existing pre-commit hook preserved", "path": str(target)}
-    target.write_text(PRE_COMMIT_TEMPLATE, encoding="utf-8")
+    import shlex
+
+    python = shlex.quote(sys.executable)
+    target.write_text(PRE_COMMIT_TEMPLATE.format(python=python), encoding="utf-8")
     try:
         target.chmod(0o755)
     except Exception:

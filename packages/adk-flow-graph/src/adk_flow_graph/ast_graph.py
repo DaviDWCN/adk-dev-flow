@@ -30,6 +30,27 @@ from adk_flow_graph.resource_graph import (
 )
 
 
+def _method_assigns_self(method: ast.AST, attr_name: str) -> bool:
+    """True when a method binds ``self.<attr_name>`` (instance field, not a class stmt)."""
+    for inner in ast.walk(method):
+        target: ast.expr | None = None
+        if isinstance(inner, ast.Assign):
+            for candidate in inner.targets:
+                if isinstance(candidate, ast.Attribute):
+                    target = candidate
+                    break
+        elif isinstance(inner, ast.AnnAssign) and isinstance(inner.target, ast.Attribute):
+            target = inner.target
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "self"
+            and target.attr == attr_name
+        ):
+            return True
+    return False
+
+
 class SymbolKind(str, Enum):
     MODULE = "module"
     CLASS = "class"
@@ -2011,7 +2032,7 @@ class CodeGraph:
         return False
 
     def _class_has_attribute(self, file_rel: str, class_name: str, attr_name: str) -> bool:
-        """Inspect AST of class_name in file_rel for fields/constants (dataclass/Pydantic/class attrs)."""
+        """Inspect AST of class_name in file_rel for fields, methods, and self assignments."""
         code = self._read_snapshot_source(file_rel)
         if not code:
             return False
@@ -2032,6 +2053,8 @@ class CodeGraph:
                     elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         if stmt.name == attr_name:
                             return True
+                        if _method_assigns_self(stmt, attr_name):
+                            return True
         return False
 
     def _module_has_attribute(self, file_rel: str, attr_name: str) -> bool:
@@ -2050,6 +2073,15 @@ class CodeGraph:
             elif isinstance(stmt, ast.Assign):
                 for t in stmt.targets:
                     if isinstance(t, ast.Name) and t.id == attr_name:
+                        return True
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if (alias.asname or alias.name) == attr_name:
+                        return True
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if bound == attr_name:
                         return True
         return False
 
