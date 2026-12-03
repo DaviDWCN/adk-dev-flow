@@ -23,6 +23,6 @@ dev = ["pytest>=8.0.0"]
 packages = ["src/adk_flow_okf"]
 
 [tool.uv.sources]
-adk-flow-core = { path = "../adk-flow-core", editable = true }
-adk-flow-sandbox = { path = "../adk-flow-sandbox", editable = true }
-adk-flow-graph = { path = "../adk-flow-graph", editable = true }
+adk-flow-core = { workspace = true }
+adk-flow-sandbox = { workspace = true }
+adk-flow-graph = { workspace = true }
