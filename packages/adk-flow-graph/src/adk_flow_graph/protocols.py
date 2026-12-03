@@ -1,17 +1,17 @@
 """Interface contracts for adk-flow-graph.
 
 These Protocols define the stable surface that orchestrator and agents
-use for impact analysis, skeleton generation, and AST audit.
+use for impact analysis and skeleton generation.
 
-Implementations currently live in the main package (ast_graph.py, cpg.py)
-and will be migrated into this package.
+Implementations live in this package (`ast_graph.CodeGraph` satisfies
+`CodeGraphProtocol`).
 """
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-from .ast_graph import AstDiffReport, ImpactReport
+from .ast_graph import ImpactReport
 
 
 @runtime_checkable
@@ -47,19 +47,3 @@ class CodeGraphProtocol(Protocol):
     def close(self) -> None:
         """Release resources (e.g. close the CAS store)."""
         ...
-
-
-def audit_ast_diff(
-    base_code: str,
-    new_code: str,
-    file_path: str = "",
-    allowed_dangerous_calls: set[str] | None = None,
-) -> AstDiffReport:
-    """Pure function: deterministic AST-level semantic audit between two code versions.
-
-    Concrete implementation lives in ast_graph.audit_ast_diff.
-    This re-export keeps the Protocol module self-contained for type checkers.
-    """
-    from .ast_graph import audit_ast_diff as _impl
-
-    return _impl(base_code, new_code, file_path, allowed_dangerous_calls)

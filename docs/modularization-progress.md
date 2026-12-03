@@ -26,6 +26,7 @@ code_refs:
 - 主包 `src/adk_dev_flow/ast_graph.py`、`cpg.py`、`resource_graph.py` 改为薄重新导出。
 - 无对 `adk-flow-core` 的硬依赖。
 - 已添加基础测试（危险调用检测、语法错误、Protocol isinstance、analyze_impact）。
+- **小清理（2026-12-02）**：Protocol docstring 已更新为“实现在本包”；`audit_ast_diff` 仅从 `ast_graph` 导出，不再放在 `protocols.py`；README 注明 okf 为可选依赖。
 
 ## 已完成
 

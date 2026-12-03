@@ -41,4 +41,8 @@ def use_graph(graph: CodeGraphProtocol) -> None:
     skeletons = graph.get_upstream_skeletons(["src/foo.py"])
 ```
 
-See `docs/graph-flow.md` for data boundaries and how the orchestrator combines this package with core.
+## Optional dependencies
+
+- **OKF document indexing**: `CodeGraph.index_docs` tries to import helpers from `adk_dev_flow.okf` when available.  
+  If the main package is not installed, a minimal built-in fallback is used (frontmatter + `code_refs` only).  
+  Full document-code linkage is available when `adk-dev-flow` is present.
