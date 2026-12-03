@@ -942,6 +942,16 @@ def _match_path_pattern(path: str, pattern: str) -> bool:
     return False
 
 
+def _is_ruff_lint_target(worktree: Path, rel_path: str) -> bool:
+    """True when a lint target exists and ruff can inspect it (directory or .py/.pyi file)."""
+    target = worktree / rel_path
+    if not target.exists():
+        return False
+    if target.is_dir():
+        return True
+    return Path(rel_path).suffix.lower() in (".py", ".pyi")
+
+
 def _load_okf_rules(
     worktree: Path,
     repo_root: Path,
@@ -1708,7 +1718,9 @@ def build_dev_workflow(
             subproc_env = build_worktree_subproc_env(worktree, os.environ)
 
             # Step 3: Resolve commands inside target repository venv (or env overrides).
-            lint_targets = [p for p in spec.allowed_paths if (worktree / p).exists()]
+            lint_targets = [
+                p for p in spec.allowed_paths if _is_ruff_lint_target(worktree, p)
+            ]
             paths_arg = " ".join(f'"{p}"' if any(c.isspace() for c in p) else p for p in lint_targets) if lint_targets else "."
             lint_override = os.environ.get("ADK_LINT_CMD")
             if lint_targets or (lint_override is not None and lint_override.strip()):
