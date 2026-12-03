@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import logging
 from datetime import datetime, timezone
 import fnmatch
 import json
@@ -19,8 +20,10 @@ from google.adk.workflow import START
 from google.genai import types
 
 from adk_flow_orchestrator import DevPipeline
+from adk_dev_flow import flow_logging
 from adk_dev_flow.ast_graph import SymbolVisitor, audit_ast_diff
 from adk_dev_flow.codebuddy_bridge import CodeBuddyLlm, run_codebuddy_worker
+from adk_dev_flow.flow_log_adapters import make_adk_runner
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
 from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relative_path, strip_dot_slash
 from adk_dev_flow.models import PreCriticReport, ReviewVerdict, SpecContract
@@ -157,6 +160,25 @@ async def _git(cmd: list[str], cwd: Path, timeout_sec: float | None = None) -> C
         if not await _git_identity_resolves(cwd):
             argv = [*_FLOW_GIT_IDENTITY, *argv]
     return await run_subprocess_safe(["git", *argv], cwd=cwd, timeout_sec=effective_timeout)
+
+
+# Effective-config snapshot recorded in run.start (issue #15): answers "which
+# configuration was in effect for this run" without touching os.environ.
+_LOGGED_ENV_KEYS = (
+    "ADK_WORKER_PROVIDER",
+    "ADK_WORKER_MODEL",
+    "ADK_CRITIC_MODEL",
+    "ADK_WORKER_MAX_TURNS",
+    "ADK_WORKER_TIMEOUT",
+    "ADK_TEST_CMD",
+    "ADK_TDD_RED_CMD",
+    "ADK_LINT_CMD",
+    "ADK_REGRESSION_CMD",
+)
+
+
+def _config_snapshot() -> dict[str, str]:
+    return {key: os.environ.get(key, "") for key in _LOGGED_ENV_KEYS}
 
 
 def enforce_deterministic_verdict_guard(
@@ -2313,21 +2335,33 @@ async def execute_workflow_run(
     await session_service.create_session(
         app_name="adk_dev_flow", user_id="developer", session_id=session_id
     )
-    runner = Runner(agent=workflow, app_name="adk_dev_flow", session_service=session_service)
 
-    payload = json.dumps(
-        {"run_id": run_id, "spec": json.loads(run["spec_json"])}, ensure_ascii=False
-    )
-    msg = types.Content(role="user", parts=[types.Part(text=payload)])
-    try:
-        async for _ in runner.run_async(
-            user_id="developer", session_id=session_id, new_message=msg
-        ):
-            pass
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        _escalate_run(store, run_id, last_error_log=f"Workflow 异常: {exc!r}")
+    with flow_logging.bind_run(repo_root=repo_root, run_id=run_id, phase="dev"):
+        flow_logging.emit(
+            "run.start",
+            session_id=session_id,
+            attempt=int(run.get("attempt") or 0),
+            human_hint=bool(human_hint),
+            config=_config_snapshot(),
+        )
+        runner = make_adk_runner(workflow, session_service)
+
+        payload = json.dumps(
+            {"run_id": run_id, "spec": json.loads(run["spec_json"])}, ensure_ascii=False
+        )
+        msg = types.Content(role="user", parts=[types.Part(text=payload)])
+        try:
+            async for _ in runner.run_async(
+                user_id="developer", session_id=session_id, new_message=msg
+            ):
+                pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            flow_logging.emit(
+                "run.crash", level=logging.ERROR, exc_info=exc, repr=repr(exc)[:500]
+            )
+            _escalate_run(store, run_id, last_error_log=f"Workflow 异常: {exc!r}")
 
 
 def build_prelock_workflow(
@@ -2501,16 +2535,25 @@ async def execute_prelock_workflow(
     await session_service.create_session(
         app_name="adk_dev_flow", user_id="developer", session_id=session_id
     )
-    runner = Runner(agent=wf, app_name="adk_dev_flow", session_service=session_service)
-    payload = json.dumps(
-        {"run_id": run_id, "spec": spec.model_dump(), "requirement": requirement or spec.summary},
-        ensure_ascii=False,
-    )
-    msg = types.Content(role="user", parts=[types.Part(text=payload)])
-    async for _ in runner.run_async(
-        user_id="developer", session_id=session_id, new_message=msg
-    ):
-        pass
+
+    with flow_logging.bind_run(repo_root=repo_root, run_id=run_id, phase="prelock"):
+        flow_logging.emit(
+            "run.start",
+            session_id=session_id,
+            attempt=0,
+            human_hint=False,
+            config=_config_snapshot(),
+        )
+        runner = make_adk_runner(wf, session_service)
+        payload = json.dumps(
+            {"run_id": run_id, "spec": spec.model_dump(), "requirement": requirement or spec.summary},
+            ensure_ascii=False,
+        )
+        msg = types.Content(role="user", parts=[types.Part(text=payload)])
+        async for _ in runner.run_async(
+            user_id="developer", session_id=session_id, new_message=msg
+        ):
+            pass
 
     final_run = store.get_run(run_id) or {}
     prelock = store.get_prelock_data(run_id)
