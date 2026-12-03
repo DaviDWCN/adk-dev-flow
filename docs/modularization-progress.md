@@ -25,7 +25,8 @@ code_refs:
 - `SandboxManager` 是对审计、清理、依赖同步的薄门面。
 - 主包三个模块改为重新导出。
 - 无对 core / graph 的依赖。
-- 基础测试覆盖路径策略、依赖规格拒绝、哈希稳定、白名单外改动审计。
+- 基础测试覆盖路径策略、依赖规格拒绝、哈希稳定、白名单内外审计、锁定测试被篡改后恢复。
+- **小优化（2026-12-03）**：`SandboxManager` 将 worktree / repo_root 解析为绝对路径。
 - 数据边界见 `docs/sandbox-flow.md`。
 
 ### adk-flow-graph (packages/adk-flow-graph) — 实现已迁移

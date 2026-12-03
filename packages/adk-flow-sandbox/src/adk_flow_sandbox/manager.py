@@ -17,8 +17,8 @@ class SandboxManager:
     """Physical sandbox bound to one worktree."""
 
     def __init__(self, worktree: Path | str, repo_root: Path | str | None = None) -> None:
-        self.worktree = Path(worktree)
-        self.repo_root = Path(repo_root) if repo_root is not None else self.worktree
+        self.worktree = Path(worktree).resolve()
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else self.worktree
 
     async def audit_changes(
         self,
