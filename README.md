@@ -273,7 +273,7 @@ uv run adk web src --port 8000
 | `ADK_RECOVERY_GRACE_PERIOD` | `600` | MCP 服务重启时，在此秒数内更新过的在途 run 不被标记为 `ESCALATED` |
 | `ADK_SKIP_TDD_RED` | `0` | 设为 `1` 可临时跳过 TDD Red 阶段门禁 |
 | `ADK_TDD_RED_CMD` | 空 | 仅覆盖红灯预检（`flow_preflight_test`）的 pytest 命令，支持 `{test_path}` 占位符；优先于 `ADK_TEST_CMD` |
-| `ADK_LINT_CMD` | 自动探测 | 静态检查命令；未配置时仅对 `allowed_paths` 中存在的文件探测 worktree 与仓库根的 `.venv`、`uv run`、`PATH`。没有这些文件，或探测后仍没有 `ruff` 时跳过，不把「找不到二进制」记成验收失败；设为 `skip` 可跳过 |
+| `ADK_LINT_CMD` | 自动探测 | 静态检查命令；支持 `{paths}` 占位符，替换为 `allowed_paths` 中实际存在的路径（含空格的路径自动加引号，为空时回退 `.`）；未配置时仅对 `allowed_paths` 中存在的文件探测 worktree 与仓库根的 `.venv`、`uv run`、`PATH`。没有这些文件，或探测后仍没有 `ruff` 时跳过，不把「找不到二进制」记成验收失败；设为 `skip` 可跳过 |
 | `ADK_TEST_CMD` | 自动探测 | 验收测试命令模板（支持 `{test_path}` 占位符），探测顺序同上 |
 | `ADK_REGRESSION_CMD` | 空 | 可选全量回归/覆盖率门禁 |
 | `ADK_VERIFY_TIMEOUT` | `180` | lint、验收测试、回归命令的单次执行超时（秒） |

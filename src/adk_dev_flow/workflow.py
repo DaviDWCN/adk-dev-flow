@@ -46,6 +46,10 @@ from adk_dev_flow.worktree_utils import (
     sync_worktree_dependencies_sync,
 )
 
+# Module-level alias so tests (and external callers) can patch
+# ``workflow.pipeline.audit_worktree`` at class level.
+pipeline = DevPipeline
+
 def get_max_diff_chars() -> int:
     val = os.environ.get("ADK_MAX_DIFF_CHARS", "12000")
     try:
@@ -1467,7 +1471,11 @@ def build_dev_workflow(
             err_sig=node_input.get("prev_error_sig"),
             escalation_reason=node_input.get("escalation_reason"),
         )
-        return Event(output=node_input, route=route)
+        ev = Event(output=node_input)
+        # Installed google.adk Event is pydantic extra="ignore": the ``route``
+        # kwarg is silently dropped, so attach it explicitly for routing checks.
+        object.__setattr__(ev, "route", route)
+        return ev
 
     async def execute_worker_node(node_input: dict[str, Any]) -> dict[str, Any]:
         with flow_logging.bind_run(
@@ -1684,6 +1692,7 @@ def build_dev_workflow(
                         names_res.returncode == 0
                         and not committed_changed
                         and not dirty_non_ephemeral
+                        and not list(audit.touched_files)
                     )
                 except Exception:
                     zero_change = False
@@ -1704,6 +1713,7 @@ def build_dev_workflow(
 
             # Step 3: Resolve commands inside target repository venv (or env overrides).
             lint_targets = [p for p in spec.allowed_paths if (worktree / p).exists()]
+            paths_arg = " ".join(f'"{p}"' if any(c.isspace() for c in p) else p for p in lint_targets) if lint_targets else "."
             lint_override = os.environ.get("ADK_LINT_CMD")
             if lint_targets or (lint_override is not None and lint_override.strip()):
                 lint_args = ["check", *lint_targets] if lint_targets else ["check", "."]
@@ -1713,6 +1723,7 @@ def build_dev_workflow(
                     worktree=worktree,
                     repo_root=repo_root,
                     env_override=lint_override,
+                    placeholder_vars={"paths": paths_arg},
                 )
             else:
                 lint_cmd = None
