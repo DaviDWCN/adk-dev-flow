@@ -75,6 +75,9 @@ VALID_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     "ABORTED": frozenset(),
 }
 
+# A plain UPDATE must not leave these. The only way out is transition_run.
+CLOSED_STATUSES: frozenset[RunStatus] = frozenset({"ABORTED", "MR_READY"})
+
 
 def is_valid_transition(from_status: str, to_status: str) -> bool:
     """Validate whether transitioning from from_status to to_status is mathematically admissible."""
@@ -259,6 +262,13 @@ class StateStore:
     def update_run(self, run_id: str, **fields: Any) -> None:
         if not fields:
             return
+        if "status" in fields:
+            current = self.get_run(run_id)
+            current_status = current.get("status") if current else None
+            if current_status in CLOSED_STATUSES and fields["status"] != current_status:
+                fields.pop("status")
+                if not fields:
+                    return
         fields["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._validate_fields(fields)
         cols = ", ".join(f"{k} = ?" for k in fields)

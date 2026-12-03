@@ -139,3 +139,36 @@ def test_helpers_ensure_and_attach(tmp_repo: Path) -> None:
 def test_protocol_isinstance(tmp_repo: Path) -> None:
     store = StateStore(tmp_repo)
     assert isinstance(store, StateStoreProtocol)
+
+
+def test_blind_update_cannot_leave_closed_status(tmp_repo: Path) -> None:
+    """A late UPDATE must not resurrect ABORTED or rewrite MR_READY."""
+    store = StateStore(tmp_repo)
+    store.create_run("aborted")
+    assert store.transition_run(
+        "aborted",
+        expected_statuses=["SPEC_DRAFTING"],
+        new_status="ABORTED",
+        enforce_matrix=True,
+    )
+    store.update_run("aborted", status="ESCALATED", last_error_log="late writer")
+    aborted = store.get_run("aborted")
+    assert aborted["status"] == "ABORTED"
+    assert aborted["last_error_log"] == "late writer"
+
+    store.create_run("ready")
+    store.update_run("ready", status="VERIFYING")
+    assert store.transition_run(
+        "ready",
+        expected_statuses=["VERIFYING"],
+        new_status="MR_READY",
+        enforce_matrix=True,
+    )
+    store.update_run("ready", status="ESCALATED", last_error_log="after publish")
+    ready = store.get_run("ready")
+    assert ready["status"] == "MR_READY"
+    assert ready["last_error_log"] == "after publish"
+
+    store.create_run("open")
+    store.update_run("open", status="RUNNING")
+    assert store.get_run("open")["status"] == "RUNNING"

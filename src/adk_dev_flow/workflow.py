@@ -1133,6 +1133,45 @@ async def run_tdd_red_preflight(
     )
 
 
+# Every status that the matrix allows into ESCALATED, including staying there.
+_ESCALATE_FROM: tuple[str, ...] = (
+    "SPEC_DRAFTING",
+    "SPEC_DESIGNED",
+    "TEST_GENERATED",
+    "PRE_CRITIC_REVIEWED",
+    "SPEC_LOCKED",
+    "RUNNING",
+    "VERIFYING",
+    "REPAIRING",
+    "REVIEWING",
+    "ESCALATED",
+)
+
+
+def _remember_without_status(store: StateStore, run_id: str, fields: dict[str, Any]) -> None:
+    """Write log and metadata fields after a status CAS has been refused."""
+    rest = {key: value for key, value in fields.items() if key != "status"}
+    if rest:
+        store.update_run(run_id, **rest)
+
+
+def _escalate_run(store: StateStore, run_id: str, **fields: Any) -> bool:
+    """Move a run to ESCALATED only from a status the matrix allows.
+
+    A run already ABORTED or MR_READY stays there. The error text is still stored.
+    """
+    ok = store.transition_run(
+        run_id,
+        expected_statuses=_ESCALATE_FROM,
+        new_status="ESCALATED",
+        enforce_matrix=True,
+        **fields,
+    )
+    if not ok:
+        _remember_without_status(store, run_id, fields)
+    return ok
+
+
 def _transition_or_update(
     store: StateStore,
     run_id: str,
@@ -1141,7 +1180,11 @@ def _transition_or_update(
     new_status: str,
     **fields: Any,
 ) -> None:
-    """Transition using enforce_matrix=True for admissible sources; allow test stubs outside pipeline."""
+    """CAS when the current status is one of the expected sources.
+
+    Closed runs (ABORTED, MR_READY) keep their status. Other unexpected
+    statuses still accept a direct write so unit tests can drive a single node.
+    """
     current = store.get_run(run_id)
     cur_status = current.get("status") if current else None
     if cur_status in expected_statuses:
@@ -1154,6 +1197,9 @@ def _transition_or_update(
         )
         if ok:
             return
+    if cur_status in ("ABORTED", "MR_READY"):
+        _remember_without_status(store, run_id, fields)
+        return
     store.update_run(run_id, status=new_status, **fields)
 
 
@@ -1947,7 +1993,7 @@ def build_dev_workflow(
                 # Fail-closed: 审计器内部错误（解析/审计/IO 异常）绝不允许静默吞掉后放行，
                 # 必须熔断为 ESCALATED 拦截发布。
                 err_msg = f"[AST 审计器内部错误，fail-closed 拦截发布] {type(exc).__name__}: {exc}"
-                store.update_run(run_id, status="ESCALATED", last_error_log=err_msg)
+                _escalate_run(store, run_id, last_error_log=err_msg)
                 return {
                     "run_id": run_id,
                     "status": "ESCALATED",
@@ -2025,7 +2071,7 @@ def build_dev_workflow(
             audit_file.write_text(audit_content, encoding="utf-8")
         except Exception as exc:
             err_msg = f"写入 Step 8 审计文件失败 ({audit_file_rel}): {exc}"
-            store.update_run(run_id, status="ESCALATED", last_error_log=err_msg)
+            _escalate_run(store, run_id, last_error_log=err_msg)
             return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
 
         head_probe = await _git(["rev-parse", "--verify", "--quiet", "HEAD"], worktree)
@@ -2033,7 +2079,7 @@ def build_dev_workflow(
             add_res = await _git(["add", "-f", "--", audit_file_rel], worktree)
             if add_res.returncode != 0:
                 err_msg = f"git add Step 8 审计文件失败 ({audit_file_rel}): {add_res.stderr.strip()}"
-                store.update_run(run_id, status="ESCALATED", last_error_log=err_msg)
+                _escalate_run(store, run_id, last_error_log=err_msg)
                 return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
             commit_res = await _git(
                 ["commit", "-m", f"docs(audit): append OKF delivery record for {run_id}"],
@@ -2043,7 +2089,7 @@ def build_dev_workflow(
                 commit_res.stdout + commit_res.stderr
             ).lower():
                 err_msg = f"提交 Step 8 审计文件失败 ({audit_file_rel}): {commit_res.stderr.strip()}"
-                store.update_run(run_id, status="ESCALATED", last_error_log=err_msg)
+                _escalate_run(store, run_id, last_error_log=err_msg)
                 return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
 
         # Formal Safety Invariant: Status MUST NOT become MR_READY unless verdict.approved is strictly True!
@@ -2104,7 +2150,7 @@ def build_dev_workflow(
             push_res = await _git(["push", "-u", "origin", branch], worktree)
             if push_res.returncode != 0:
                 err_msg = f"git push 失败: {push_res.stderr.strip()}"
-                store.update_run(run_id, status="ESCALATED", last_error_log=err_msg)
+                _escalate_run(store, run_id, last_error_log=err_msg)
                 return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
 
             desc = _format_mr_description(
@@ -2124,9 +2170,9 @@ def build_dev_workflow(
             except Exception as mr_exc:
                 tip_short = head_sha[:12] if head_sha else "HEAD"
                 err_msg = f"远端分支 {branch} 已推送 (tip={tip_short})，但创建 PR/MR 失败: {mr_exc}"
-                store.update_run(
+                _escalate_run(
+                    store,
                     run_id,
-                    status="ESCALATED",
                     head_sha=head_sha,
                     last_error_log=err_msg,
                 )
@@ -2248,7 +2294,7 @@ async def execute_workflow_run(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        store.update_run(run_id, status="ESCALATED", last_error_log=f"Workflow 异常: {exc!r}")
+        _escalate_run(store, run_id, last_error_log=f"Workflow 异常: {exc!r}")
 
 
 def build_prelock_workflow(

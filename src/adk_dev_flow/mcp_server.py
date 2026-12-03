@@ -30,6 +30,25 @@ from adk_dev_flow.workflow import (
 from adk_dev_flow.worktree_utils import compute_sha256_bytes, matches_test_code_sha256
 
 
+def _wait_for_cancelled_task(task: asyncio.Task[Any]) -> None:
+    """Wait out a cancelled task when this thread is not already inside a loop.
+
+    flow_unlock is synchronous. Inside the MCP loop, blocking would deadlock
+    the same loop the task needs in order to notice cancellation. A late status
+    write is refused by the store once the run is ABORTED or MR_READY.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return
+    try:
+        asyncio.run(asyncio.wait_for(asyncio.shield(task), timeout=5.0))
+    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+        return
+
+
 _RUNTIME_PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -1138,6 +1157,7 @@ class FlowService:
             task = self.bg_tasks.pop(target_id, None)
             if task and not task.done():
                 task.cancel()
+                _wait_for_cancelled_task(task)
             run = store.get_run(target_id)
             if run and run["status"] in ACTIVE_STATUSES:
                 target_status = "ESCALATED" if is_valid_transition(run["status"], "ESCALATED") else "ABORTED"
@@ -1355,6 +1375,9 @@ class FlowService:
         if remove_worktree and run.get("worktree_path"):
             wt_warning = await self._remove_worktree(run["worktree_path"], repo_root=root)
 
+        # The task may have moved the status during the wait. CAS from that
+        # status, not from the snapshot taken before cancel.
+        run = store.get_run(run_id) or run
         if run["status"] != "ABORTED":
             store.transition_run(
                 run_id,
