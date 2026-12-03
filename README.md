@@ -108,7 +108,7 @@ adk-dev-flow-init . --with-ci
 
 ## 3. 完整的 MCP 工具一览
 
-服务注册于 Antigravity / CodeBuddy / Cursor 等 IDE，提供以下 22 个原子工具：
+服务注册于 Antigravity / CodeBuddy / Cursor 等 IDE，提供以下 23 个原子工具：
 
 | 工具名 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -250,6 +250,10 @@ uv run adk web src --port 8000
 | `GITLAB_CA_BUNDLE` | 空 | 企业自签根证书 PEM 文件路径 |
 | `GITLAB_SSL_VERIFY` | `true` | TLS 校验开关 |
 | `ADK_MAX_RETRIES` | `3` | 工兵自愈重试上限轮次 |
+| `ADK_LOG_LEVEL` | `INFO` | 运行日志级别（`DEBUG` / `INFO` / `WARNING` / `OFF`）；`DEBUG` 同时启用 `google_adk.workflow` 节点日志与长摘录，详见 `docs/observability.md` |
+| `ADK_LOG_DIR` | `<repo>/.adk/logs` | 结构化运行日志目录（per-run `events.jsonl` 与 artifacts） |
+| `ADK_LOG_STDERR` | `auto` | stderr 人类可读流开关（`auto` 仅在 TTY 输出；`1` / `0` 强制） |
+| `ADK_LOG_RETENTION_DAYS` | `30` | run 日志目录保留天数（服务启动时清理，`0` 不清理） |
 | `ADK_WORKER_TIMEOUT` | `300` | 工兵执行超时时间（秒），超长任务可按项目定制；`spike` 型任务取 2 倍 |
 | `ADK_WORKER_MAX_TURNS` | `15` | 工兵 CLI 交互轮次基线；spike 型任务自动取 4 倍且不低于 60 |
 | `ADK_WORKER_PROVIDER` | `codebuddy` | 工兵后端类型（`codebuddy` / `mock`） |
@@ -325,7 +329,7 @@ uv run python scripts/benchmark_models.py
 
 ## 9. 🧩 Agent 插件化与自动化同步 (Antigravity Plugin)
 
-为了任何 Agent（如 Antigravity 主智能体、Subagent、Swarm Worker 或外部 Coding Agent）都能开箱即用调用本项目的 22 个 FastMCP 原子工具、AST 图谱分析以及确定的工程规约，项目支持标准插件化打包与**双轨自动同步**：
+为了任何 Agent（如 Antigravity 主智能体、Subagent、Swarm Worker 或外部 Coding Agent）都能开箱即用调用本项目的 23 个 FastMCP 原子工具、AST 图谱分析以及确定的工程规约，项目支持标准插件化打包与**双轨自动同步**：
 
 ### 插件结构
 - `plugin.json`：定义插件元数据、版本号、提示词建议（Suggested Prompts）与 256x256 矢量徽标；CodeBuddy 要求的清单同时写入 `.codebuddy-plugin/plugin.json`。
