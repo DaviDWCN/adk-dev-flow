@@ -190,20 +190,20 @@ class TestForgeClients(unittest.TestCase):
             self.assertEqual(forge.platform_name, "null")
 
         # Priority 2: Remote URL inspection (when origin is github.com)
-        with patch("adk_dev_flow.forge_client.get_git_remote_url", return_value="https://github.com/myorg/myrepo.git"):
+        with patch("adk_flow_forge.forge_client.get_git_remote_url", return_value="https://github.com/myorg/myrepo.git"):
             with patch.dict(os.environ, {"GITHUB_TOKEN": "gh_secret"}, clear=True):
                 forge = get_git_forge()
                 self.assertEqual(forge.platform_name, "github")
                 self.assertEqual(forge.repo, "myorg/myrepo")
 
         # Priority 3: Remote URL inspection (when origin is gitlab)
-        with patch("adk_dev_flow.forge_client.get_git_remote_url", return_value="https://gitlab.internal.com/group/proj.git"):
+        with patch("adk_flow_forge.forge_client.get_git_remote_url", return_value="https://gitlab.internal.com/group/proj.git"):
             with patch.dict(os.environ, {"GITLAB_TOKEN": "gl_secret", "GITLAB_URL": "https://gitlab.internal.com"}, clear=True):
                 forge = get_git_forge()
                 self.assertEqual(forge.platform_name, "gitlab")
 
         # Fallback to Null when empty
-        with patch("adk_dev_flow.forge_client.get_git_remote_url", return_value=""):
+        with patch("adk_flow_forge.forge_client.get_git_remote_url", return_value=""):
             with patch.dict(os.environ, {}, clear=True):
                 forge = get_git_forge()
                 self.assertEqual(forge.platform_name, "null")
@@ -222,7 +222,7 @@ class TestGitHubCredentialHelperFallback(unittest.TestCase):
             stdout="protocol=https\nhost=github.com\nusername=u\npassword=tok-from-helper\n\n"
         )
         env = {"GITHUB_TOKEN": "", "GH_TOKEN": ""}
-        with patch("adk_dev_flow.forge_client.subprocess.run", return_value=proc) as mock_run, \
+        with patch("adk_flow_forge.forge_client.subprocess.run", return_value=proc) as mock_run, \
                 patch.dict(os.environ, env):
             client = GitHubClient(repository="org/repo")
         self.assertEqual(client.token, "tok-from-helper")
@@ -232,7 +232,7 @@ class TestGitHubCredentialHelperFallback(unittest.TestCase):
     def test_env_token_wins_over_helper(self) -> None:
         proc = self._credential_proc(stdout="password=from-helper\n")
         env = {"GITHUB_TOKEN": "env-token", "GH_TOKEN": ""}
-        with patch("adk_dev_flow.forge_client.subprocess.run", return_value=proc) as mock_run, \
+        with patch("adk_flow_forge.forge_client.subprocess.run", return_value=proc) as mock_run, \
                 patch.dict(os.environ, env):
             client = GitHubClient(repository="org/repo")
         self.assertEqual(client.token, "env-token")
@@ -241,7 +241,7 @@ class TestGitHubCredentialHelperFallback(unittest.TestCase):
     def test_helper_failure_yields_disabled_forge(self) -> None:
         proc = self._credential_proc(returncode=1)
         env = {"GITHUB_TOKEN": "", "GH_TOKEN": ""}
-        with patch("adk_dev_flow.forge_client.subprocess.run", return_value=proc), \
+        with patch("adk_flow_forge.forge_client.subprocess.run", return_value=proc), \
                 patch.dict(os.environ, env):
             client = GitHubClient(repository="org/repo")
         self.assertEqual(client.token, "")

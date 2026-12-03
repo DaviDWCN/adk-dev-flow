@@ -3,17 +3,18 @@ type: ArchitectureDoc
 title: 'Graph 模块数据流与边界说明'
 status: active
 component: graph
-date: '2026-12-01'
+date: '2026-12-03'
 code_refs:
+  - packages/adk-flow-graph/src/adk_flow_graph/ast_graph.py
+  - packages/adk-flow-graph/src/adk_flow_graph/cpg.py
+  - packages/adk-flow-graph/src/adk_flow_graph/resource_graph.py
   - src/adk_dev_flow/ast_graph.py
-  - src/adk_dev_flow/cpg.py
-  - src/adk_dev_flow/resource_graph.py
   - packages/adk-flow-core
 ---
 
 # Graph 模块数据流与边界说明
 
-本文档梳理当前代码图谱（CodeGraph / CPG）在 adk-dev-flow 核心流程中的职责、数据边界，以及它与已独立的 `adk-flow-core` 之间的接口关系。目标是为后续将 graph 提取为独立包（`adk-flow-graph`）提供清晰的契约基础。
+本文档梳理当前代码图谱（CodeGraph / CPG）在 adk-dev-flow 核心流程中的职责、数据边界，以及它与已独立的 `adk-flow-core` 之间的接口关系。实现已在 `packages/adk-flow-graph`；主包 `src/adk_dev_flow/ast_graph.py` 只做重新导出。
 
 ## 1. 模块职责概览
 
@@ -153,17 +154,17 @@ def audit_ast_diff(
 - core 包不引入 AST/CPG 依赖
 - 两者通过调用方（orchestrator）组合，无循环依赖
 
-## 5. 后续提取建议
+## 5. 提取状态
 
-1. ~~创建 `packages/adk-flow-graph/`~~ **已完成骨架**（`protocols.py` 已声明 `CodeGraphProtocol`）。
-2. 将 `CodeGraph`、`audit_ast_diff`、CPG 构建与资源图迁入该包。
+1. `packages/adk-flow-graph/` 已承接 `CodeGraph`、`audit_ast_diff`、CPG 与资源图。
+2. `CodeGraphProtocol` 在该包的 `protocols.py`。
 3. 主包通过重新导出保持兼容。
-4. 独立 CLI 入口保持 `adk-impact` 可用。
-5. 更新本文档与 `docs/cpg-cas-architecture.md` 中的路径引用。
+4. 独立 CLI 入口保持 `adk-dev-flow-impact` 可用。
 
 ## 6. 参考
 
-- 现有实现：`src/adk_dev_flow/ast_graph.py`、`src/adk_dev_flow/cpg.py`
+- 实现：`packages/adk-flow-graph/src/adk_flow_graph/ast_graph.py`、`cpg.py`、`resource_graph.py`
+- 兼容入口：`src/adk_dev_flow/ast_graph.py`、`src/adk_dev_flow/cpg.py`
 - CAS 架构细节：`docs/cpg-cas-architecture.md`
 - 核心数据流：`docs/core-data-flow.md`
 - 模块化进度：`docs/modularization-progress.md`

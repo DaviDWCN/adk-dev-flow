@@ -141,3 +141,34 @@ def test_sandbox_factory_is_used(tmp_path: Path) -> None:
     assert report.ok is True
     assert seen == [tmp_path]
     pipe.close()
+
+
+def test_analyze_syncs_injected_graph(tmp_path: Path) -> None:
+    from adk_flow_graph import ImpactReport
+
+    class _Graph:
+        def __init__(self) -> None:
+            self.synced = False
+
+        def analyze_impact(self, targets, **kwargs):
+            return ImpactReport(target_paths=list(targets))
+
+        def sync_working_tree(self) -> None:
+            self.synced = True
+
+        def close(self) -> None:
+            pass
+
+    graph = _Graph()
+    pipe = DevPipeline(tmp_path, graph=graph)
+    pipe.analyze(["src/app.py"], sync_working_tree=True)
+    assert graph.synced is True
+    pipe.close()
+
+
+def test_lock_spec_respects_transition_matrix(tmp_path: Path) -> None:
+    pipe = offline_pipeline(tmp_path)
+    pipe.open_run("r1")
+    assert pipe.lock_spec("r1", _spec(), enforce_matrix=True, expected_statuses=("SPEC_DRAFTING",))
+    assert pipe.lock_spec("r1", _spec(), enforce_matrix=True, expected_statuses=("SPEC_DRAFTING",)) is False
+    pipe.close()

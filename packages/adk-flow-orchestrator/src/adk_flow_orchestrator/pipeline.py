@@ -45,13 +45,68 @@ class DevPipeline:
     def open_run(self, run_id: str, issue_iid: int | None = None) -> dict:
         return ensure_run(self.store, run_id, issue_iid=issue_iid)
 
-    def lock_spec(self, run_id: str, spec: SpecContractProtocol) -> bool:
-        return attach_spec(self.store, run_id, spec, lock=True)
+    def analyze(
+        self,
+        targets: Sequence[str],
+        *,
+        root: Path | str | None = None,
+        sync_working_tree: bool = False,
+        auto_narrow_from_git: bool = False,
+    ) -> ImpactReport:
+        """Impact analysis.
 
-    def analyze(self, targets: Sequence[str]) -> ImpactReport:
-        if self.graph is None:
-            self.graph = CodeGraph(self.repo_root)
-        return self.graph.analyze_impact(list(targets))
+        A different ``root`` (for example a worktree) uses a short-lived graph
+        so it does not replace the pipeline's own graph. ``sync_working_tree``
+        matches the pre-lock path, which must see uncommitted files.
+        """
+        analysis_root = Path(root).resolve() if root is not None else self.repo_root
+        temporary: CodeGraph | None = None
+        graph: CodeGraphProtocol
+        if analysis_root == self.repo_root:
+            if self.graph is None:
+                self.graph = CodeGraph(self.repo_root)
+            graph = self.graph
+        else:
+            temporary = CodeGraph(analysis_root)
+            graph = temporary
+        try:
+            if sync_working_tree and hasattr(graph, "sync_working_tree"):
+                graph.sync_working_tree()
+            return graph.analyze_impact(
+                list(targets),
+                auto_narrow_from_git=auto_narrow_from_git,
+            )
+        finally:
+            if temporary is not None:
+                temporary.close()
+
+    def lock_spec(
+        self,
+        run_id: str,
+        spec: SpecContractProtocol,
+        *,
+        enforce_matrix: bool = False,
+        expected_statuses: Sequence[str] | None = None,
+    ) -> bool:
+        """Attach a spec and move the run to SPEC_LOCKED when the status allows it.
+
+        The simple path matches ``attach_spec(..., lock=True)``. Pass
+        ``enforce_matrix`` and ``expected_statuses`` when the caller already
+        applied stricter gates and only needs the same CAS write.
+        """
+        if expected_statuses is None and not enforce_matrix:
+            return attach_spec(self.store, run_id, spec, lock=True)
+        allowed = list(
+            expected_statuses
+            or ("SPEC_DRAFTING", "SPEC_DESIGNED", "TEST_GENERATED", "PRE_CRITIC_REVIEWED")
+        )
+        return self.store.transition_run(
+            run_id,
+            expected_statuses=allowed,
+            new_status="SPEC_LOCKED",
+            enforce_matrix=enforce_matrix,
+            spec_json=spec.model_dump_json(),
+        )
 
     async def audit_worktree(
         self,

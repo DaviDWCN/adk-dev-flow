@@ -21,3 +21,6 @@ __all__ = [
     "normalize_relative_path",
     "strip_dot_slash",
 ]
+
+if __name__ == "__main__":
+    main()

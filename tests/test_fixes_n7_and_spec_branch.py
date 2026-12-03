@@ -69,7 +69,15 @@ class TestFixesN7AndSpecBranch(unittest.IsolatedAsyncioTestCase):
             encoding="utf-8",
         )
 
-        src_path = str(Path(__file__).resolve().parents[1] / "src")
+        root = Path(__file__).resolve().parents[1]
+        src_path = os.pathsep.join(
+            [
+                str(root / "src"),
+                str(root / "packages" / "adk-flow-core" / "src"),
+                str(root / "packages" / "adk-flow-forge" / "src"),
+                str(root / "packages" / "adk-flow-sandbox" / "src"),
+            ]
+        )
         env = {
             **dict(os.environ),
             "PYTHONPATH": src_path,

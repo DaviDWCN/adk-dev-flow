@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 from fastmcp import FastMCP
 
+from adk_flow_orchestrator import DevPipeline
 from adk_dev_flow.dashboard import get_dashboard_html
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
 from adk_dev_flow.guard import is_path_under
@@ -155,6 +156,10 @@ class FlowService:
             self._startup_package_fingerprint = None
             self._startup_source_fingerprint = None
 
+    def _pipeline(self, root: Path | None = None, store: StateStore | None = None) -> DevPipeline:
+        """Compose the four packages around this service's store and forge."""
+        return DevPipeline(root or self.repo_root, store=store or self.store, forge=self.gl)
+
     def _check_runtime_code_drift(self) -> str | None:
         """Detect on-disk package or repo source/template edits made after FlowService started."""
         try:
@@ -279,7 +284,7 @@ class FlowService:
                     f"已跳过自动拉取 Issue 详情，请手动结合需求起草 Spec。"
                 )
 
-        self.store.create_run(run_id=run_id, issue_iid=issue_iid)
+        self._pipeline().open_run(run_id, issue_iid=issue_iid)
         self._run_roots[run_id] = self.repo_root
         result: dict[str, Any] = {
             "run_id": run_id,
@@ -760,12 +765,11 @@ class FlowService:
                 )
             }
 
-        ok = store.transition_run(
+        ok = self._pipeline(root, store).lock_spec(
             run_id,
-            expected_statuses=PRE_LOCK_STATUSES,
-            new_status="SPEC_LOCKED",
+            spec,
             enforce_matrix=True,
-            spec_json=spec.model_dump_json(),
+            expected_statuses=PRE_LOCK_STATUSES,
         )
         if not ok:
             return {
@@ -776,12 +780,12 @@ class FlowService:
             }
 
         ast_impact: dict[str, Any] | None = None
+        pipe = self._pipeline(root, store)
         try:
-            from adk_dev_flow.ast_graph import CodeGraph
-
-            with CodeGraph(root) as cg:
-                cg.sync_working_tree()
-                report = cg.analyze_impact(spec.allowed_paths)
+            report = pipe.analyze(
+                spec.allowed_paths,
+                sync_working_tree=True,
+            )
             ast_impact = {
                 "impacted_production_files": report.impacted_production_files,
                 "impacted_test_files": report.impacted_test_files,
@@ -793,6 +797,8 @@ class FlowService:
             }
         except Exception:
             ast_impact = None
+        finally:
+            pipe.close()
 
         res: dict[str, Any] = {
             "run_id": run_id,
@@ -816,22 +822,27 @@ class FlowService:
         auto_narrow_from_git: bool = False,
     ) -> dict[str, Any]:
         root, store, _ = self._resolve_context(run_id=run_id)
-        from adk_dev_flow.ast_graph import CodeGraph
+        if include_skeletons:
+            from adk_dev_flow.ast_graph import CodeGraph
 
-        with CodeGraph(root) as cg:
-            if include_working_tree:
-                cg.sync_working_tree()
-            if include_skeletons:
+            with CodeGraph(root) as cg:
+                if include_working_tree:
+                    cg.sync_working_tree()
                 result = cg.get_test_generation_context(
                     target_paths,
                     auto_narrow_from_git=auto_narrow_from_git,
                 )
-            else:
-                report = cg.analyze_impact(
+        else:
+            pipe = self._pipeline(root, store)
+            try:
+                report = pipe.analyze(
                     target_paths,
+                    sync_working_tree=include_working_tree,
                     auto_narrow_from_git=auto_narrow_from_git,
                 )
-                result = report.to_dict()
+            finally:
+                pipe.close()
+            result = report.to_dict()
 
         if run_id:
             run = store.get_run(run_id)

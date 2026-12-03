@@ -106,7 +106,15 @@ class TestGuard(unittest.TestCase):
         self.assertIn("受控研发流", reason)
 
     def test_cli_hook_exit_codes_and_fail_closed_json(self) -> None:
-        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        root = Path(__file__).resolve().parents[1]
+        src_dir = os.pathsep.join(
+            [
+                str(root / "src"),
+                str(root / "packages" / "adk-flow-core" / "src"),
+                str(root / "packages" / "adk-flow-forge" / "src"),
+                str(root / "packages" / "adk-flow-sandbox" / "src"),
+            ]
+        )
         env = {
             **os.environ,
             "PYTHONPATH": src_dir,

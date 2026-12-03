@@ -20,6 +20,7 @@ from .worktree_utils import (
     audit_worktree_changes,
     compute_file_sha256,
     compute_sha256_bytes,
+    get_preferred_python_interpreter,
     sanitize_worktree_state,
     sync_worktree_dependencies_sync,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "compute_file_sha256",
     "compute_sha256_bytes",
     "evaluate_file_edit",
+    "get_preferred_python_interpreter",
     "is_path_under",
     "is_protected_path",
     "no_window_kwargs",

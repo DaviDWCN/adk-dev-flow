@@ -10,6 +10,8 @@ code_refs:
   - packages/adk-flow-sandbox
   - packages/adk-flow-forge
   - packages/adk-flow-orchestrator
+  - packages/adk-flow-mutation
+  - packages/adk-flow-okf
   - src/adk_dev_flow/__init__.py
 ---
 
@@ -29,6 +31,13 @@ code_refs:
 - 主包 `pipeline.py` 重新导出。
 - 数据边界见 `docs/orchestrator-flow.md`。
 - **小优化（2026-12-03）**：默认 forge 为 `NullGitForge`，避免子目录继承父仓库 remote；可注入 `sandbox_factory`；`close()` 不关闭外部传入的 graph；支持上下文管理器。
+
+- **接入主路径（2026-12-03）**：`flow_init` 走 `open_run`；`flow_lock_spec` 在原有门禁之后走 `lock_spec`；影响面和 worktree 审计走 `DevPipeline`。骨架提取仍直接用 `CodeGraph`。八步 ADK runner 仍在主包。
+
+### adk-flow-mutation / adk-flow-okf
+
+- `mutation` 只依赖 sandbox。主包 `mutation.py` 重新导出。
+- `okf` 依赖 core 和 sandbox，代码对照检查可选依赖 graph。不并进 core。主包 `okf.py` 重新导出，`python -m adk_dev_flow.okf` 仍可用。
 
 ### adk-flow-forge (packages/adk-flow-forge)
 
@@ -106,10 +115,10 @@ code_refs:
 - `docs/sandbox-flow.md`：Sandbox 数据边界与 `SandboxManagerProtocol`。
 - `docs/orchestrator-flow.md`：编排层如何调用四个包。
 - `docs/forge-flow.md`：Forge 数据边界与 `GitForgeProtocol`。
-- `docs/cpg-cas-architecture.md`：仍描述当前实现细节，路径尚未改到 `packages/adk-flow-graph`。
+- `docs/cpg-cas-architecture.md`：实现路径已改到 `packages/adk-flow-graph`；主包 `ast_graph.py` 只做重新导出。
 - core 包自身 `README.md` 已包含独立使用说明与 helpers 示例。
 
 ## 下一步
 
-1. 让 `workflow.py` 的八步流程改为调用 `DevPipeline`，而不是直接 import 各包的具体函数
-2. 同步 `docs/cpg-cas-architecture.md` 中的实现路径
+1. 全量 `pytest` 需要在装有 Google ADK 的环境再跑一遍；这次只跑了不导入 ADK 的测试
+2. `mcp_server`、`dashboard`、`codebuddy_bridge` 仍留在主包

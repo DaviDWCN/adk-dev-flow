@@ -412,13 +412,20 @@ class TestWorktreeDependencyIsolation(unittest.TestCase):
                 seen_cmds.append([str(c) for c in cmd])
                 return SimpleNamespace(returncode=0, stdout="1 passed", stderr="", timed_out=False)
 
+            async def _audit_ok(*_args, **_kwargs):
+                return SimpleNamespace(
+                    ok=True,
+                    violations=[],
+                    touched_files=["src/mypkg/__init__.py"],
+                )
+
             with patch.dict(os.environ, {"ADK_PYTHON": r"C:\custom\venv\python.exe", "ADK_LINT_CMD": "skip"}, clear=False):
                 with patch(
                     "adk_dev_flow.workflow.resolve_tool_command",
                     side_effect=lambda tool, *a, **kw: None if tool == "ruff" else ["pytest", "-q", "tests/test_a.py"],
                 ):
                     with patch("shutil.which", return_value=None):
-                        with patch("adk_dev_flow.workflow.audit_worktree_changes", return_value=SimpleNamespace(ok=True, violations=[], touched_files=["src/mypkg/__init__.py"])):
+                        with patch("adk_flow_sandbox.manager.audit_worktree_changes", _audit_ok):
                             with patch("adk_dev_flow.workflow.run_subprocess_safe", side_effect=fake_safe):
                                 asyncio.run(verify_node({"spec": spec.model_dump(), "worktree": str(root), "attempt": 0, "locked_test_sha256": "abc", "locked_test_commit_sha": "HEAD", "worker_summary": "ok", "worker_changed_files": ["src/mypkg/__init__.py"]}))
 

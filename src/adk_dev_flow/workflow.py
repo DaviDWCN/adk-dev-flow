@@ -18,6 +18,7 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import START
 from google.genai import types
 
+from adk_flow_orchestrator import DevPipeline
 from adk_dev_flow.ast_graph import SymbolVisitor, audit_ast_diff
 from adk_dev_flow.codebuddy_bridge import CodeBuddyLlm, run_codebuddy_worker
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
@@ -30,7 +31,6 @@ from adk_dev_flow.subproc import CommandResult, no_window_kwargs, run_subprocess
 from adk_dev_flow.worktree_utils import (
     _is_ephemeral_runtime_artifact,
     _parse_porcelain_paths,
-    audit_worktree_changes,
     build_worktree_subproc_env,
     compute_error_signature,
     compute_file_sha256,
@@ -1166,6 +1166,7 @@ def build_dev_workflow(
 ) -> Workflow:
     """Build an async ADK 2.x Graph Workflow bound to a specific run_id via closure."""
     verification_state: dict[str, Any] = {}
+    pipeline = DevPipeline(repo_root, store=store, forge=gl)
 
     async def prepare_worktree_node(node_input: Any) -> dict[str, Any]:
         text = node_input.parts[0].text if hasattr(node_input, "parts") else str(node_input)
@@ -1502,7 +1503,7 @@ def build_dev_workflow(
         )
 
         # Step 1: Unbypassable physical Git & SHA-256 audit BEFORE running any tests.
-        audit = await audit_worktree_changes(
+        audit = await pipeline.audit_worktree(
             worktree,
             allowed_paths=spec.allowed_paths,
             acceptance_test_path=spec.acceptance_test_path,
@@ -2261,13 +2262,13 @@ def build_prelock_workflow(
         spec = SpecContract.model_validate(payload["spec"])
         requirement = str(payload.get("requirement") or spec.summary)
 
-        from adk_dev_flow.ast_graph import CodeGraph
-
         target_paths = list(spec.allowed_paths)
-        with CodeGraph(repo_root) as cg:
-            cg.sync_working_tree()
-            report = cg.analyze_impact(target_paths)
+        pipeline = DevPipeline(repo_root, store=store)
+        try:
+            report = pipeline.analyze(target_paths, sync_working_tree=True)
             impact_dict = report.to_dict()
+        finally:
+            pipeline.close()
 
         store.merge_prelock_data(
             run_id,
