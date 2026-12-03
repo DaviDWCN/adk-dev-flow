@@ -48,7 +48,7 @@ code_refs:
   - 评审报告自动生成并提交到分支 `.adk/audit/review_{run_id}.md`，随 MR 形成不可篡改的证据链。
   - 项目工程规约（`.adk/knowledge/rules/`）自动注入工兵上下文，免除外部复杂向量库。派发时按 `allowed_paths` 路由：无 `paths` / `tags` 的规约总是注入，带 `paths` 的按路径匹配，只带 `tags` 的在派发路径会被跳过（`adk-dev-flow-init` 写入的基线规约目前属于后者）。
 - 🌐 **Google ADK Web UI 原生可视化**：
-  - 暴露标准 `root_agent`，可一键启动官方 ADK Web 控制台，实时查看 Trace 时间线、会话快照与工具状态。
+  - 暴露标准 `root_agent`，可一键启动官方 ADK Web 控制台，查看交互式协调器会话的 Trace 时间线与工具状态（覆盖 `adk web` 交互路径；后台流水线的可观测性见 `docs/observability.md` 的结构化运行日志）。
 - 🔄 **高可用多任务并发与抽象 Provider**：
   - CAS 原子状态转移保证零竞争分叉；支持 `flow_active_runs` 多任务监控、`flow_unlock` 锁自愈与 `flow_abort_all` 一键清理。
   - 支持可插拔 Worker Runtime Provider（`CodeBuddyWorkerProvider`、`MockWorkerProvider`、自定义 Provider）。
@@ -125,6 +125,7 @@ adk-dev-flow-init . --with-ci
 | `flow_pre_critic_from_file` | 异步 | **Step 3 前置 AI Critic（OKF 文件版）**：直接读取 `.adk/specs/*.md` 执行前置双审，与 `flow_lock_spec_from_file` 配套使用 |
 | `flow_dispatch` | 异步 | CAS 状态转移，后台拉起隔离 Worktree、执行工兵实现、TDD 校验与确定性 Step 8 AST/DFG 门禁 |
 | `flow_status` | 同步 | 实时查询执行阶段、重试轮次、报错日志及 GitLab / GitHub PR/MR 链接 |
+| `flow_logs` | 同步 | **按 run_id 查询结构化事件日志**（worker 轮次 / 门禁裁决 / 子进程 / 状态转移 / 崩溃栈，支持事件与级别过滤及 `format="timeline"` 人类可读时间线，详见 `docs/observability.md`） |
 | `flow_dashboard` | 同步 | **打开像素工坊卡通工位动画看板**（支持 Antigravity 侧边栏/对话内嵌与实时渲染） |
 | `flow_resume` | 异步 | 对处于 `ESCALATED` 熔断的流水线注入人工指令，在原隔离 Worktree 中恢复运行 |
 | `flow_active_runs` | 同步 | 查询当前并发进行的所有活跃流水线状态 |
@@ -225,7 +226,7 @@ uv run adk web src --port 8000
 
 打开浏览器访问 **http://127.0.0.1:8000** 即可体验：
 - **Agent 图拓扑与对话**：直接在 Web 界面与 `adk_dev_flow` 协调器对话。
-- **Session & Traces 链路**：可视化审查每一次步骤转移、时间开销与调用结果。
+- **Session & Traces 链路**：可视化审查交互式会话的步骤转移、时间开销与调用结果（后台流水线 run 的结构化日志用 `flow_logs` 查询，见 `docs/observability.md`）。
 - **Artifacts 制品浏览器**：查看每次运行生成的 Diff 补丁与 OKF 评审报告。
 
 ---

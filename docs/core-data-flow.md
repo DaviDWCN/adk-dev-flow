@@ -135,6 +135,7 @@ flowchart TD
 4. **日志与路由**：
    - 全绿：写入 `attempt_logs`（`worker_summary`、`worker_changed_files`），保持 `VERIFYING` 路由至 `passed -> publish_mr_node`。
    - 失败：调用 `compute_error_signature` 脱敏生成 16 位指纹并写回 `attempt_logs` 与 `runs`。触发 `zero_change`、连续两轮 `err_sig` 相同或 `next_attempt > ADK_MAX_RETRIES` 时 CAS 转 `ESCALATED` 并路由至 `escalated -> escalate_node`；否则转 `REPAIRING` 回流 `execute_worker_node`。
+   - 每轮同时向 `.adk/logs/runs/<run_id>/events.jsonl` 发 `verify.round` 与 `gate.decision` 结构化记录（完整裁决、指纹、熔断原因），读取方式见 `docs/observability.md`。
 
 ### 3.5 阶段 E：静态硬门禁、只读 Critic 与交付（`publish_mr_node`）
 
