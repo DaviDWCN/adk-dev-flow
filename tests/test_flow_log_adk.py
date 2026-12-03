@@ -26,6 +26,18 @@ from adk_dev_flow.flow_log_adapters import make_adk_runner
 from adk_dev_flow.state_store import StateStore
 
 
+class _StdoutGuard:
+    def __init__(self) -> None:
+        self.chars = 0
+
+    def write(self, text: str) -> int:  # noqa: D102
+        self.chars += len(text)
+        return len(text)
+
+    def flush(self) -> None:  # noqa: D102
+        return None
+
+
 def _read_events(tmp: Path, run_id: str) -> list[dict]:
     path = tmp / ".adk" / "logs" / "runs" / run_id / "events.jsonl"
     if not path.exists():
@@ -344,6 +356,120 @@ class TestDirectInstrumentation(unittest.IsolatedAsyncioTestCase):
         artifacts = self.repo / ".adk" / "logs" / "runs" / "critic1" / "artifacts"
         self.assertTrue(any(p.name.endswith("critic-prompt.txt") for p in artifacts.iterdir()))
         self.assertTrue(any(p.name.endswith("critic-response.txt") for p in artifacts.iterdir()))
+
+
+class TestMcpLayer(unittest.IsolatedAsyncioTestCase):
+    """Issue #17: middleware, run.cancelled, flow_logs tool, log_dir pointer."""
+
+    def setUp(self) -> None:
+        import subprocess
+        import tempfile
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=Tester", "-c", "user.email=t@e.com", *args],
+                capture_output=True, text=True, check=True,
+            )
+            return res.stdout.strip()
+
+        self._tmp_ctx = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp_ctx.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-b", "main")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "__init__.py").write_text("", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "baseline")
+
+        flow_logging.reset_logging_state()
+        flow_logging.setup_logging(self.repo)
+        self.addCleanup(self._tmp_ctx.cleanup)
+        self.addCleanup(flow_logging.reset_logging_state)
+
+    def _service(self):
+        from adk_dev_flow.forge_client import GitLabClient
+        from adk_dev_flow.mcp_server import FlowService
+
+        store = StateStore(self.repo)
+        return FlowService(self.repo, store, GitLabClient())
+
+    def _server_file(self) -> Path:
+        return self.repo / ".adk" / "logs" / "server.jsonl"
+
+    def _read_file(self, path: Path) -> list[dict]:
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    async def test_server_start_recorded(self) -> None:
+        self._service()  # construction emits server.start
+        records = self._read_file(self._server_file())
+        starts = [rec for rec in records if rec["event"] == "server.start"]
+        self.assertTrue(starts)
+        self.assertIn("recovered_runs", starts[0]["data"])
+
+    async def test_run_cancelled_recorded_from_task_done_callback(self) -> None:
+        service = self._service()
+        store = service.store
+        store.create_run("cancelrun")
+        task = asyncio.create_task(asyncio.sleep(30))
+        service._register_task("cancelrun", task)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.15)
+        events = _read_events(self.repo, "cancelrun")
+        cancelled = [rec for rec in events if rec["event"] == "run.cancelled"]
+        self.assertTrue(cancelled, "run.cancelled must be recorded from the done callback")
+        self.assertGreaterEqual(cancelled[0]["data"]["elapsed_sec"], 0)
+
+    async def test_flow_status_returns_log_dir_pointer(self) -> None:
+        service = self._service()
+        store = service.store
+        store.create_run("ptr")
+        (self.repo / ".adk" / "logs" / "runs" / "ptr").mkdir(parents=True)
+        with flow_logging.bind_run(repo_root=str(self.repo), run_id="ptr"):
+            flow_logging.emit("probe.evt")
+        status = service.flow_status("ptr")
+        self.assertEqual(status["log_dir"], str(self.repo / ".adk" / "logs" / "runs" / "ptr"))
+        self.assertIn("log_health", status)
+
+    async def test_tool_call_middleware_and_flow_logs_tool(self) -> None:
+        from fastmcp import Client
+        from adk_dev_flow.mcp_server import create_mcp_server
+
+        store = StateStore(self.repo)
+        store.create_run("mcp1")
+        with flow_logging.bind_run(repo_root=str(self.repo), run_id="mcp1"):
+            flow_logging.emit("worker.round", outcome="ok")
+            flow_logging.emit("verify.round", outcome="passed")
+
+        mcp, service = create_mcp_server(repo_root=self.repo)
+        guard = _StdoutGuard()
+        with mock.patch("sys.stdout", guard):
+            async with Client(mcp) as client:
+                await client.call_tool("flow_status", {"run_id": "mcp1"})
+                logs = await client.call_tool(
+                    "flow_logs", {"run_id": "mcp1", "event": "worker.round"}
+                )
+                timeline = await client.call_tool(
+                    "flow_logs", {"run_id": "mcp1", "format": "timeline"}
+                )
+        self.assertEqual(guard.chars, 0)
+
+        run_records = _read_events(self.repo, "mcp1")
+        tool_calls = [rec for rec in run_records if rec["event"] == "tool.call"]
+        self.assertTrue(tool_calls, "tool.call must land in the run file when run_id is bound")
+        by_tool = {rec["data"]["tool"]: rec for rec in tool_calls}
+        self.assertIn("flow_status", by_tool)
+        self.assertTrue(by_tool["flow_status"]["data"]["ok"])
+
+        logs_data = getattr(logs, "data", None) or json.loads(logs.content[0].text)
+        self.assertEqual(logs_data["total"], 1)
+        self.assertEqual(logs_data["records"][0]["event"], "worker.round")
+
+        timeline_data = getattr(timeline, "data", None) or json.loads(timeline.content[0].text)
+        self.assertIn("worker.round", timeline_data["timeline"])
 
 
 if __name__ == "__main__":

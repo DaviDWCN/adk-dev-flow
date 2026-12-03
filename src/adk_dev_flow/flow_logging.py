@@ -324,19 +324,18 @@ def _bound_value(value: Any, max_len: int, depth: int = 0) -> Any:
 
 
 class _Target:
-    """One append-mode file sink with cap handling and a permanent circuit breaker."""
+    """One append-mode file sink with cap handling and a permanent circuit breaker.
+
+    每条记录打开-追加-关闭（不缓存句柄）：Windows 下不长期持锁，保留清理与
+    临时目录回收不再被占用阻塞；写完即入内核页缓存，进程崩溃不丢已发生记录。
+    """
 
     def __init__(self, path: Path, cap_bytes: int, rotate_keep: int = 0) -> None:
         self.path = path
         self.cap_bytes = cap_bytes
         self.rotate_keep = rotate_keep
-        self.handle: Any = None
         self.disabled = False
         self.writes = 0
-
-    def _open(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = open(self.path, "a", encoding="utf-8", buffering=1)
 
     def _size(self) -> int:
         try:
@@ -345,8 +344,7 @@ class _Target:
             return 0
 
     def rotate(self) -> None:
-        """server.jsonl 轮转：cur -> .1 -> .2 -> .3（丢弃最旧）。"""
-        self.close()
+        """server.jsonl 轮转：cur -> .1（旧的 .1 直接覆盖）。"""
         for index in range(self.rotate_keep - 1, 0, -1):
             src = self.path.with_name(f"{self.path.name}.{index}")
             dst = self.path.with_name(f"{self.path.name}.{index + 1}")
@@ -367,18 +365,13 @@ class _Target:
     def write(self, line: str) -> None:
         if self.disabled:
             raise OSError("target disabled (circuit breaker open)")
-        if self.handle is None:
-            self._open()
-        self.handle.write(line)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(line)
         self.writes += 1
 
     def close(self) -> None:
-        if self.handle is not None:
-            try:
-                self.handle.close()
-            except OSError:
-                pass
-            self.handle = None
+        return None
 
 
 class JsonlHandler(logging.Handler):

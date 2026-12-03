@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +16,10 @@ from typing import Any
 
 import yaml
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 
 from adk_flow_orchestrator import DevPipeline
+from adk_dev_flow import flow_logging
 from adk_dev_flow.dashboard import get_dashboard_html
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
 from adk_dev_flow.guard import is_path_under
@@ -71,6 +76,52 @@ def _cancel_task_and_wait(task: asyncio.Task[Any], timeout: float = 5.0) -> None
 
 
 _RUNTIME_PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+class FlowToolLogMiddleware(Middleware):
+    """Record every MCP tool call with duration and outcome (issue #17).
+
+    One record per call (not start/end pairs) so a tool that crashes mid-call
+    keeps nothing behind and loses nothing earlier. Logging failures are
+    swallowed entirely: the middleware never alters the tool result. When the
+    arguments carry a run_id, the whole call runs under that run context so
+    inner records (status transitions, subprocesses) land in the run's file.
+    """
+
+    def __init__(self, service: "FlowService") -> None:
+        self._service = service
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):  # type: ignore[no-untyped-def]
+        tool_name = getattr(context.message, "name", None) or "unknown"
+        args = getattr(context.message, "arguments", None)
+        args = args if isinstance(args, dict) else {}
+        run_id = args.get("run_id") if isinstance(args.get("run_id"), str) else None
+        started = time.perf_counter()
+        error: str | None = None
+        cm = (
+            flow_logging.bind_run(repo_root=self._service.repo_root, run_id=run_id, phase="mcp")
+            if run_id
+            else contextlib.nullcontext()
+        )
+        with cm:
+            try:
+                return await call_next(context)
+            except Exception as exc:
+                error = repr(exc)[:500]
+                raise
+            finally:
+                try:
+                    fields: dict[str, Any] = {
+                        "tool": tool_name,
+                        "args": args,
+                        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                        "ok": error is None,
+                    }
+                    if error:
+                        fields["error"] = error
+                    flow_logging.emit("tool.call", **fields)
+                except Exception:
+                    pass
 
 
 def parse_epic_into_subtasks(epic_text: str, default_labels: list[str] | None = None) -> list[dict[str, Any]]:
@@ -167,6 +218,7 @@ class FlowService:
         recovery_grace_period: float | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
+        flow_logging.setup_logging(self.repo_root)
         self.store = store
         self.gl: BaseGitForge = forge or gl or get_git_forge(self.repo_root)
         self.forge: BaseGitForge = self.gl
@@ -184,6 +236,12 @@ class FlowService:
                 recovery_grace_period = 0.0 if "PYTEST_CURRENT_TEST" in os.environ else 600.0
         # Mark any in-flight runs left over from a prior server restart as ESCALATED.
         self.recovered_runs = self.store.recover_orphaned_runs(grace_period_seconds=recovery_grace_period)
+        flow_logging.emit(
+            "server.start",
+            pid=os.getpid(),
+            recovered_runs=self.recovered_runs,
+            log_health=flow_logging.get_health(),
+        )
         try:
             from adk_dev_flow.plugin_builder import (
                 compute_runtime_package_fingerprint,
@@ -236,10 +294,36 @@ class FlowService:
 
     def _register_task(self, run_id: str, task: asyncio.Task[None]) -> None:
         self.bg_tasks[run_id] = task
+        started = time.monotonic()
 
         def _cleanup(_t: asyncio.Task[None]) -> None:
             if self.bg_tasks.get(run_id) is _t:
                 self.bg_tasks.pop(run_id, None)
+            # issue #17: external cancel (flow_abort/unlock/restart) skips ADK's
+            # after_run path entirely, so the task done-callback is the only place
+            # a cancellation can be observed and recorded.
+            try:
+                if _t.cancelled():
+                    flow_logging.emit_for(
+                        run_id,
+                        self.repo_root,
+                        "run.cancelled",
+                        level=logging.WARNING,
+                        elapsed_sec=round(time.monotonic() - started, 2),
+                    )
+                else:
+                    exc = _t.exception()
+                    if exc is not None:
+                        flow_logging.emit_for(
+                            run_id,
+                            self.repo_root,
+                            "run.task_error",
+                            level=logging.ERROR,
+                            error=repr(exc)[:500],
+                            exc_info=exc,
+                        )
+            except Exception:
+                pass
 
         task.add_done_callback(_cleanup)
 
@@ -1142,6 +1226,7 @@ class FlowService:
         active_run_id = (marker.get("run_id") or marker.get("active_run_id")) if marker else None
         active_ids = marker.get("active_run_ids", []) if marker else []
         is_holding_lock = bool(marker and (active_run_id == run_id or run_id in active_ids))
+        log_dir = self.repo_root / ".adk" / "logs" / "runs" / run_id
         res = {
             "run_id": run["run_id"],
             "status": run["status"],
@@ -1160,6 +1245,9 @@ class FlowService:
             "current_locked_run_id": active_run_id,
             "updated_at": run["updated_at"],
         }
+        if log_dir.is_dir():
+            res["log_dir"] = str(log_dir)
+            res["log_health"] = flow_logging.get_health()
         if run["status"] == "ESCALATED":
             res["guidance"] = (
                 "流水线已熔断 (ESCALATED)。可通过 flow_resume 注入补充指令恢复，"
@@ -1693,6 +1781,7 @@ def create_mcp_server(
     service = FlowService(resolved_root, resolved_store, resolved_forge)
 
     mcp = FastMCP("adk-dev-flow")
+    mcp.add_middleware(FlowToolLogMiddleware(service))
 
     @mcp.tool()
     async def flow_create_issue(
@@ -1817,6 +1906,26 @@ def create_mcp_server(
     def flow_status(run_id: str) -> dict[str, Any]:
         """查询确定性开发流的实时阶段、修复轮次、报错日志及 MR 链接。"""
         return service.flow_status(run_id=run_id)
+
+    @mcp.tool()
+    def flow_logs(
+        run_id: str,
+        limit: int = 50,
+        event: str | None = None,
+        level: str | None = None,
+        grep: str | None = None,
+        format: str = "json",
+    ) -> dict[str, Any]:
+        """按 run_id 查询结构化事件日志（worker 轮次/门禁裁决/子进程/状态转移），format="timeline" 返回人类可读时间线。"""
+        return flow_logging.read_run_log(
+            run_id,
+            repo_root=service.repo_root,
+            limit=limit,
+            event=event,
+            level=level,
+            grep=grep,
+            format=format,
+        )
 
     @mcp.tool()
     def flow_list(limit: int = 10) -> dict[str, Any]:
