@@ -75,6 +75,9 @@ VALID_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     "ABORTED": frozenset(),
 }
 
+# A plain UPDATE must not leave these. The only way out is transition_run.
+CLOSED_STATUSES: frozenset[RunStatus] = frozenset({"ABORTED", "MR_READY"})
+
 
 def is_valid_transition(from_status: str, to_status: str) -> bool:
     """Validate whether transitioning from from_status to to_status is mathematically admissible."""
@@ -261,11 +264,33 @@ class StateStore:
             return
         fields["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._validate_fields(fields)
-        cols = ", ".join(f"{k} = ?" for k in fields)
-        vals = list(fields.values()) + [run_id]
+        requested_status = fields.get("status")
+        stored_status: str | None = None
         with self._connect() as conn:
-            conn.execute(f"UPDATE runs SET {cols} WHERE run_id = ?", vals)
-        if "status" in fields:
+            if requested_status is None:
+                cols = ", ".join(f"{k} = ?" for k in fields)
+                vals = list(fields.values()) + [run_id]
+                conn.execute(f"UPDATE runs SET {cols} WHERE run_id = ?", vals)
+            else:
+                # One statement, so a commit that lands ABORTED or MR_READY
+                # between a read and this write cannot be overwritten.
+                closed = tuple(sorted(CLOSED_STATUSES))
+                assignments = [
+                    "status = CASE WHEN status IN (?, ?) AND status != ? THEN status ELSE ? END"
+                ]
+                params: list[Any] = [*closed, requested_status, requested_status]
+                for key, value in fields.items():
+                    if key == "status":
+                        continue
+                    assignments.append(f"{key} = ?")
+                    params.append(value)
+                params.append(run_id)
+                row = conn.execute(
+                    f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ? RETURNING status",
+                    params,
+                ).fetchone()
+                stored_status = str(row["status"]) if row is not None else None
+        if requested_status is not None and stored_status == requested_status:
             self._sync_active_marker()
 
     def transition_run(
