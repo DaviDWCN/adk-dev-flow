@@ -1453,7 +1453,25 @@ def build_dev_workflow(
             "human_hint": human_hint or "",
         }
 
+    def _route(node_input: dict[str, Any], route: str, reason: str | None = None) -> Event:
+        """Structured record for every self-heal routing decision (issue #16)."""
+        flow_logging.emit(
+            "gate.decision",
+            route=route,
+            reason=reason,
+            attempt=node_input.get("attempt"),
+            err_sig=node_input.get("prev_error_sig"),
+            escalation_reason=node_input.get("escalation_reason"),
+        )
+        return Event(output=node_input, route=route)
+
     async def execute_worker_node(node_input: dict[str, Any]) -> dict[str, Any]:
+        with flow_logging.bind_run(
+            node="execute_worker_node", attempt=int(node_input.get("attempt") or 0)
+        ):
+            return await _execute_worker_node_impl(node_input)
+
+    async def _execute_worker_node_impl(node_input: dict[str, Any]) -> dict[str, Any]:
         spec = SpecContract.model_validate(node_input["spec"])
         worktree = Path(node_input["worktree"])
         attempt = int(node_input["attempt"])
@@ -1590,6 +1608,12 @@ def build_dev_workflow(
         return node_input
 
     async def verify_python_node(node_input: dict[str, Any]) -> Event:
+        with flow_logging.bind_run(
+            node="verify_python_node", attempt=int(node_input.get("attempt") or 0)
+        ):
+            return await _verify_python_node_impl(node_input)
+
+    async def _verify_python_node_impl(node_input: dict[str, Any]) -> Event:
         spec = SpecContract.model_validate(node_input["spec"])
         worktree = Path(node_input["worktree"])
         attempt = int(node_input["attempt"])
@@ -1851,7 +1875,16 @@ def build_dev_workflow(
                 run_id,
                 last_error_log="[Verification] ✅ 物理跑测全绿，正在执行 AST 静态门禁与交付入库",
             )
-            return Event(output=node_input, route="passed")
+            flow_logging.emit(
+                "verify.round",
+                outcome="passed",
+                audit_ok=audit.ok,
+                zero_change=False,
+                test_exit=test_res.returncode if test_res is not None else 0,
+                lint_exit=lint_res.returncode if (lint_cmd and lint_res is not None) else 0,
+                test_summary=summary_line,
+            )
+            return _route(node_input, "passed")
 
         combined_err = "\n\n".join(failure_sections)
         err_sig = compute_error_signature(combined_err, worktree=worktree)
@@ -1878,6 +1911,24 @@ def build_dev_workflow(
             last_error_sig=err_sig,
             last_error_log=combined_err[-4000:],
         )
+        flow_logging.emit(
+            "verify.round",
+            outcome="failed",
+            audit_ok=audit.ok,
+            audit_violation_count=len(audit.violations),
+            zero_change=zero_change,
+            test_exit=test_res.returncode if test_res is not None else None,
+            lint_exit=lint_res.returncode if (lint_cmd and lint_res is not None) else None,
+            err_sig=err_sig,
+            prev_error_sig=node_input.get("prev_error_sig"),
+            next_attempt=next_attempt,
+            repeated_same_error=repeated_same_error,
+            sections=[section.split("]", 1)[0].lstrip("[") for section in failure_sections],
+            combined_err_artifact=flow_logging.write_artifact(
+                f"verify-a{attempt}-combined_err.txt", combined_err
+            )
+            or None,
+        )
 
         # Zero-output violation escalates immediately — a fresh round would repeat
         # the same nothing (lesson: run 558a138f54eb burned 3 rounds on empty worktrees).
@@ -1891,7 +1942,7 @@ def build_dev_workflow(
                 expected_statuses=("VERIFYING",),
                 new_status="ESCALATED",
             )
-            return Event(output=node_input, route="escalated")
+            return _route(node_input, "escalated", reason="zero_change")
 
         # Fixed off-by-one: MAX_REPAIR_ATTEMPTS=3 allows initial(0) + repair rounds 1, 2, 3.
         max_retries = get_max_repair_attempts()
@@ -1907,7 +1958,11 @@ def build_dev_workflow(
                 expected_statuses=("VERIFYING",),
                 new_status="ESCALATED",
             )
-            return Event(output=node_input, route="escalated")
+            return _route(
+                node_input,
+                "escalated",
+                reason="repeated_same_error" if repeated_same_error else "max_retries",
+            )
 
         _transition_or_update(
             store,
@@ -1915,7 +1970,7 @@ def build_dev_workflow(
             expected_statuses=("VERIFYING",),
             new_status="REPAIRING",
         )
-        return Event(output=node_input, route="retry")
+        return _route(node_input, "retry")
 
     async def publish_mr_node(node_input: Any) -> dict[str, Any]:
         run = store.get_run(run_id)

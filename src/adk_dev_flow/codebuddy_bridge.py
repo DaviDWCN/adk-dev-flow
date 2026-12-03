@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import socket
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from pydantic import BaseModel
 
+from adk_dev_flow import flow_logging
 from adk_dev_flow.subproc import run_subprocess_safe
 from adk_dev_flow.worktree_utils import strip_markdown_code_fence
 
@@ -323,6 +326,11 @@ class CodeBuddyLlm(BaseLlm):
             f"【审查规约】\n{system_instruction_text}\n\n" if system_instruction_text else ""
         ) + f"【输入上下文】\n{prompt_body}{schema_prompt}"
 
+        # issue #16: critic calls bypass ADK flows entirely (direct BaseLlm call
+        # at workflow.py run_pre_critic_review), so plugin hooks never fire —
+        # log the prompt and raw response here instead.
+        critic_prompt_artifact = flow_logging.write_artifact("critic-prompt.txt", full_prompt)
+
         binary_name = self.cli_bin or os.environ.get("CODEBUDDY_BIN", "codebuddy")
         resolved_bin = shutil.which(binary_name) or binary_name
 
@@ -347,44 +355,93 @@ class CodeBuddyLlm(BaseLlm):
         if model_name and model_name not in ("codebuddy-cli", "codebuddy"):
             cmd.extend(["--model", model_name])
 
+        flow_logging.emit(
+            "critic.call.start",
+            model=model_name or self.model,
+            has_schema=has_schema,
+            timeout_sec=self.timeout_sec,
+            prompt_len=len(full_prompt),
+            prompt_artifact=critic_prompt_artifact or None,
+        )
+        started = time.perf_counter()
+
         cmd.extend(["--port", "0"])
         llm_env = os.environ.copy()
         llm_env.pop("PORT", None)
         llm_env.pop("CODEBUDDY_PORT", None)
 
-        res = await run_subprocess_safe(
-            cmd,
-            env=llm_env,
-            timeout_sec=float(self.timeout_sec),
-            stdin_text=full_prompt,
-        )
-        if res.timed_out:
-            raise RuntimeError(f"CodeBuddyLlm 调用超时 ({self.timeout_sec}s): {res.stderr}")
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"CodeBuddyLlm 调用失败 (exit={res.returncode}): {res.stderr[:1000]}"
+        try:
+            res = await run_subprocess_safe(
+                cmd,
+                env=llm_env,
+                timeout_sec=float(self.timeout_sec),
+                stdin_text=full_prompt,
             )
-
-        text = _extract_json_substring(res.stdout) if has_schema else res.stdout
-        if has_schema:
-            try:
-                parsed_obj = json.loads(text)
-                unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
-                if unwrapped_obj is not parsed_obj:
-                    text = json.dumps(unwrapped_obj, ensure_ascii=False)
-            except Exception:
-                text = json.dumps(
-                    {
-                        "approved": False,
-                        "blocking_issues": [
-                            f"模型未按 JSON Schema 格式输出有效 JSON 结论: {text[:200]}"
-                        ],
-                        "summary": text[:400] or "Critic 输出无法解析为 JSON",
-                    },
-                    ensure_ascii=False,
+            if res.timed_out:
+                flow_logging.emit(
+                    "critic.call",
+                    level=logging.ERROR,
+                    outcome="timeout",
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    stderr_tail=res.stderr[-2000:],
+                )
+                raise RuntimeError(f"CodeBuddyLlm 调用超时 ({self.timeout_sec}s): {res.stderr}")
+            if res.returncode != 0:
+                flow_logging.emit(
+                    "critic.call",
+                    level=logging.ERROR,
+                    outcome="nonzero_exit",
+                    returncode=res.returncode,
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    stderr_tail=res.stderr[-2000:],
+                )
+                raise RuntimeError(
+                    f"CodeBuddyLlm 调用失败 (exit={res.returncode}): {res.stderr[:1000]}"
                 )
 
-        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
+            text = _extract_json_substring(res.stdout) if has_schema else res.stdout
+            parse_ok = True
+            if has_schema:
+                try:
+                    parsed_obj = json.loads(text)
+                    unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
+                    if unwrapped_obj is not parsed_obj:
+                        text = json.dumps(unwrapped_obj, ensure_ascii=False)
+                except Exception:
+                    parse_ok = False
+                    text = json.dumps(
+                        {
+                            "approved": False,
+                            "blocking_issues": [
+                                f"模型未按 JSON Schema 格式输出有效 JSON 结论: {text[:200]}"
+                            ],
+                            "summary": text[:400] or "Critic 输出无法解析为 JSON",
+                        },
+                        ensure_ascii=False,
+                    )
+
+            response_artifact = flow_logging.write_artifact("critic-response.txt", res.stdout or "")
+            flow_logging.emit(
+                "critic.call",
+                outcome="ok",
+                parse_ok=parse_ok,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                returncode=0,
+                response_artifact=response_artifact or None,
+                response_len=len(res.stdout or ""),
+            )
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
+        except Exception as exc:
+            if not isinstance(exc, RuntimeError):
+                flow_logging.emit(
+                    "critic.call",
+                    level=logging.ERROR,
+                    outcome="error",
+                    error=repr(exc)[:300],
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    exc_info=exc,
+                )
+            raise
 
 
 _MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9_.:/@-]+$")
@@ -515,6 +572,19 @@ async def run_codebuddy_worker(
     else:
         cmd.extend(["-p", prompt])
 
+    # issue #16: the raw worker transcript is the top post-mortem artifact
+    # (lesson: run 558a138f54eb) — always persisted next to the run log.
+    prompt_artifact = flow_logging.write_artifact("worker-prompt.txt", prompt)
+    flow_logging.emit(
+        "worker.round.start",
+        model=valid_model or "(default)",
+        max_turns=max_turns,
+        timeout_sec=timeout_sec,
+        stdin_prompt=use_stdin,
+        prompt_len=len(prompt),
+        prompt_artifact=prompt_artifact or None,
+    )
+    started = time.perf_counter()
     res = await run_subprocess_safe(
         cmd,
         cwd=worktree,
@@ -522,9 +592,32 @@ async def run_codebuddy_worker(
         timeout_sec=float(timeout_sec),
         stdin_text=prompt if use_stdin else None,
     )
+    duration_ms = (time.perf_counter() - started) * 1000
+    stdout_artifact = flow_logging.write_artifact("worker-stdout.json", res.stdout or "")
+    stderr_artifact = flow_logging.write_artifact("worker-stderr.txt", res.stderr or "")
     if res.timed_out:
+        flow_logging.emit(
+            "worker.round",
+            level=logging.ERROR,
+            outcome="timeout",
+            returncode=res.returncode,
+            duration_ms=duration_ms,
+            stdout_artifact=stdout_artifact or None,
+            stderr_artifact=stderr_artifact or None,
+            stderr_tail=res.stderr[-2000:],
+        )
         raise RuntimeError(f"CodeBuddy Worker 执行超时 ({timeout_sec}s): {res.stderr}")
     if res.returncode != 0:
+        flow_logging.emit(
+            "worker.round",
+            level=logging.ERROR,
+            outcome="nonzero_exit",
+            returncode=res.returncode,
+            duration_ms=duration_ms,
+            stdout_artifact=stdout_artifact or None,
+            stderr_artifact=stderr_artifact or None,
+            stderr_tail=res.stderr[-2000:],
+        )
         raise RuntimeError(
             f"CodeBuddy Worker 异常退出 (exit={res.returncode}): {res.stderr[:1000]}"
         )
@@ -533,7 +626,34 @@ async def run_codebuddy_worker(
     try:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
+            flow_logging.emit(
+                "worker.round",
+                outcome="ok",
+                returncode=0,
+                duration_ms=duration_ms,
+                stdout_artifact=stdout_artifact or None,
+                stderr_artifact=stderr_artifact or None,
+                parsed_keys=sorted(str(key) for key in parsed.keys())[:20],
+                changed_files_count=len(parsed.get("changed_files") or []),
+                summary_len=len(str(parsed.get("summary") or "")),
+            )
             return parsed
+        flow_logging.emit(
+            "worker.round",
+            outcome="ok_unparsed",
+            returncode=0,
+            duration_ms=duration_ms,
+            stdout_artifact=stdout_artifact or None,
+            stderr_artifact=stderr_artifact or None,
+        )
         return {"changed_files": [], "summary": str(parsed)[:500]}
     except json.JSONDecodeError:
+        flow_logging.emit(
+            "worker.round",
+            outcome="ok_text",
+            returncode=0,
+            duration_ms=duration_ms,
+            stdout_artifact=stdout_artifact or None,
+            stderr_artifact=stderr_artifact or None,
+        )
         return {"changed_files": [], "summary": text[:500]}

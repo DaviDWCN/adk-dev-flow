@@ -182,5 +182,169 @@ class TestRegistration(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestDirectInstrumentation(unittest.IsolatedAsyncioTestCase):
+    """Issue #16: worker / critic / verify / gate emit records and artifacts."""
+
+    def setUp(self) -> None:
+        import subprocess
+        import tempfile
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=Tester", "-c", "user.email=t@e.com", *args],
+                capture_output=True, text=True, check=True,
+            )
+            return res.stdout.strip()
+
+        self._tmp_ctx = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp_ctx.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-b", "main")
+        (self.repo / "src" / "mypkg").mkdir(parents=True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "src" / "mypkg" / "__init__.py").write_text(
+            "def solve() -> int:\n    return 0\n", encoding="utf-8"
+        )
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "chore: baseline")
+
+        flow_logging.reset_logging_state()
+        flow_logging.setup_logging(self.repo)
+        # LIFO: reset closes cached handles before the temp dir is removed
+        self.addCleanup(self._tmp_ctx.cleanup)
+        self.addCleanup(flow_logging.reset_logging_state)
+
+    def _shim(self, body: str) -> Path:
+        shim = self.root / "shim_worker.py"
+        shim.write_text(body, encoding="utf-8")
+        return shim
+
+    async def test_zero_change_run_records_worker_verify_gate_chain(self) -> None:
+        from adk_dev_flow.forge_client import GitLabClient
+        from adk_dev_flow.mcp_server import FlowService
+        from adk_dev_flow.models import AtomicTask, SpecContract
+        from adk_dev_flow.workflow import execute_workflow_run
+        import os as _os
+        import sys as _sys
+        from unittest.mock import patch
+
+        shim = self._shim(
+            "import json, sys\n"
+            "_ = sys.stdin.read() if '-p' in sys.argv and sys.argv[-1] == '-p' else ''\n"
+            "print(json.dumps({'changed_files': [], 'summary': 'inspected only'}))\n"
+        )
+        store = StateStore(self.repo)
+        service = FlowService(self.repo, store, GitLabClient())
+        run_id = (await service.flow_init("Noop worker logging test"))["run_id"]
+        spec = SpecContract(
+            title="Zero change with logging",
+            summary="Verify worker/verify/gate records",
+            allowed_paths=["src/mypkg/"],
+            acceptance_test_path="tests/test_solve.py",
+            acceptance_test_code="from src.mypkg import solve\ndef test_solve():\n    assert solve() == 42\n",
+            require_tdd_red=True,
+            require_mutation_gate=False,
+            tasks=[AtomicTask(id="T1", title="Solve", description="Return 42", target_files=["src/mypkg/__init__.py"])],
+        )
+        service.flow_lock_spec(run_id, spec, strict_prelock=False)
+
+        env = {
+            "ADK_WORKER_PROVIDER": "codebuddy",
+            "CODEBUDDY_BIN": _sys.executable,
+            "CODEBUDDY_BIN_ARGS": json.dumps([str(shim)]),
+            "CODEBUDDY_USE_STDIN": "1",
+            "ADK_TEST_CMD": f'"{_sys.executable}" -m pytest -q {{test_path}}',
+            "ADK_LINT_CMD": "skip",
+            "ADK_MAX_RETRIES": "3",
+        }
+        with patch.dict(_os.environ, env, clear=False):
+            await execute_workflow_run(self.repo, store, GitLabClient(), run_id)
+
+        self.assertEqual(store.get_run(run_id)["status"], "ESCALATED")
+        events = _read_events(self.repo, run_id)
+        names = [rec["event"] for rec in events]
+
+        self.assertIn("run.start", names)
+        self.assertIn("worker.round.start", names)
+        worker_rounds = [rec for rec in events if rec["event"] == "worker.round"]
+        self.assertTrue(worker_rounds and worker_rounds[0]["data"]["outcome"] == "ok")
+        self.assertIn("subprocess.end", names)
+        verifies = [rec for rec in events if rec["event"] == "verify.round"]
+        self.assertTrue(verifies and verifies[0]["data"]["outcome"] == "failed")
+        self.assertTrue(verifies[0]["data"]["zero_change"] is True)
+        gates = [rec for rec in events if rec["event"] == "gate.decision"]
+        self.assertTrue(gates)
+        self.assertEqual(gates[-1]["data"]["route"], "escalated")
+        self.assertEqual(gates[-1]["data"]["reason"], "zero_change")
+        transitions = [rec for rec in events if rec["event"] == "status.transition"]
+        self.assertTrue(any(rec["data"]["to_status"] == "ESCALATED" for rec in transitions))
+
+        artifacts_dir = self.repo / ".adk" / "logs" / "runs" / run_id / "artifacts"
+        self.assertTrue((artifacts_dir / "000001-worker-prompt.txt").exists()
+                        or any(p.name.endswith("worker-prompt.txt") for p in artifacts_dir.iterdir()))
+        self.assertTrue(any(p.name.endswith("worker-stdout.json") for p in artifacts_dir.iterdir()))
+        self.assertTrue(any(p.name.endswith("combined_err.txt") for p in artifacts_dir.iterdir()))
+
+    async def test_worker_round_artifacts_written_on_unit_call(self) -> None:
+        from adk_dev_flow import codebuddy_bridge
+        from adk_dev_flow.subproc import CommandResult
+
+        async def fake_run(cmd, **kwargs):
+            return CommandResult(
+                returncode=0,
+                stdout=json.dumps({"changed_files": ["a.py"], "summary": "done"}),
+                stderr="",
+                timed_out=False,
+            )
+
+        worktree = self.repo
+        with mock.patch.object(codebuddy_bridge, "run_subprocess_safe", side_effect=fake_run):
+            with flow_logging.bind_run(repo_root=str(self.repo), run_id="unitw", attempt=1):
+                result = await codebuddy_bridge.run_codebuddy_worker(
+                    worktree=worktree, prompt="实现它", run_id="unitw",
+                    allowed_paths=["src/"], locked_tests=["tests/t.py"], max_turns=5,
+                )
+        self.assertEqual(result["changed_files"], ["a.py"])
+        events = _read_events(self.repo, "unitw")
+        self.assertIn("worker.round.start", [rec["event"] for rec in events])
+        rounds = [rec for rec in events if rec["event"] == "worker.round"]
+        self.assertEqual(rounds[0]["data"]["outcome"], "ok")
+        self.assertEqual(rounds[0]["attempt"], 1)
+        artifacts = self.repo / ".adk" / "logs" / "runs" / "unitw" / "artifacts"
+        self.assertTrue(any(p.name.endswith("worker-prompt.txt") for p in artifacts.iterdir()))
+        prompt_content = next(p for p in artifacts.iterdir() if p.name.endswith("worker-prompt.txt")).read_text(encoding="utf-8")
+        self.assertEqual(prompt_content, "实现它")
+
+    async def test_critic_call_records_prompt_and_response(self) -> None:
+        from adk_dev_flow import codebuddy_bridge
+        from adk_dev_flow.subproc import CommandResult
+        from google.adk.models.llm_request import LlmRequest
+
+        async def fake_run(cmd, **kwargs):
+            return CommandResult(
+                returncode=0, stdout='{"approved": true}', stderr="", timed_out=False
+            )
+
+        with mock.patch.object(codebuddy_bridge, "run_subprocess_safe", side_effect=fake_run):
+            llm = codebuddy_bridge.CodeBuddyLlm()
+            req = LlmRequest(
+                model="codebuddy-critic",
+                contents=[types.Content(role="user", parts=[types.Part(text="审查这个")])],
+            )
+            with flow_logging.bind_run(repo_root=str(self.repo), run_id="critic1", phase="prelock"):
+                responses = [resp async for resp in llm.generate_content_async(req, stream=False)]
+        self.assertEqual(len(responses), 1)
+        events = _read_events(self.repo, "critic1")
+        names = [rec["event"] for rec in events]
+        self.assertIn("critic.call.start", names)
+        calls = [rec for rec in events if rec["event"] == "critic.call"]
+        self.assertEqual(calls[0]["data"]["outcome"], "ok")
+        self.assertTrue(calls[0]["data"]["parse_ok"])
+        artifacts = self.repo / ".adk" / "logs" / "runs" / "critic1" / "artifacts"
+        self.assertTrue(any(p.name.endswith("critic-prompt.txt") for p in artifacts.iterdir()))
+        self.assertTrue(any(p.name.endswith("critic-response.txt") for p in artifacts.iterdir()))
+
+
 if __name__ == "__main__":
     unittest.main()
