@@ -8,12 +8,25 @@ code_refs:
   - packages/adk-flow-core
   - packages/adk-flow-graph
   - packages/adk-flow-sandbox
+  - packages/adk-flow-forge
   - src/adk_dev_flow/__init__.py
 ---
 
 # 模块化拆分进度
 
 ## 已完成
+
+### adk-flow-forge (packages/adk-flow-forge)
+
+**接口契约**（`protocols.py`）：
+- `GitForgeProtocol`：`platform_name` / `enabled` / `get_issue` / `create_issue` / `create_or_update_mr` / `post_mr_note` / `mark_mr_ready`
+
+**内容**：
+- `GitHubClient`、`GitLabClient`、`NullGitForge`、`get_git_forge` 已迁入本包。
+- 主包 `forge_client.py` 改为重新导出；`gitlab_client.py` 仍从主包转发。
+- 不依赖 core / graph / sandbox。GitHub 依赖 `httpx`；GitLab 的 `python-gitlab` 为可选 extra。
+- 基础测试覆盖标题前缀、remote 解析、Null forge 与工厂的离线开关。
+- 数据边界见 `docs/forge-flow.md`。
 
 ### adk-flow-sandbox (packages/adk-flow-sandbox)
 
@@ -77,11 +90,11 @@ code_refs:
 - `docs/graph-flow.md`：已补充 Graph 模块数据流、数据边界、与 core 的接口关系，以及建议的 `CodeGraphProtocol`。
 - `docs/core-data-flow.md`：已标注 StateStore / SpecContract 迁移至 `packages/adk-flow-core`。
 - `docs/sandbox-flow.md`：Sandbox 数据边界与 `SandboxManagerProtocol`。
+- `docs/forge-flow.md`：Forge 数据边界与 `GitForgeProtocol`。
 - `docs/cpg-cas-architecture.md`：仍描述当前实现细节，路径尚未改到 `packages/adk-flow-graph`。
 - core 包自身 `README.md` 已包含独立使用说明与 helpers 示例。
 
 ## 下一步
 
-1. 提取 `adk-flow-forge`（GitHub / GitLab 客户端）
-2. 编排层改为通过 Protocol 组装 core / graph / sandbox / forge
-3. 同步 `docs/cpg-cas-architecture.md` 中的实现路径
+1. 编排层改为通过 Protocol 组装 core / graph / sandbox / forge
+2. 同步 `docs/cpg-cas-architecture.md` 中的实现路径

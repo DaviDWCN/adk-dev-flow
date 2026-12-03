@@ -12,6 +12,7 @@ dependencies = [
     "adk-flow-core",
     "adk-flow-graph",
     "adk-flow-sandbox",
+    "adk-flow-forge",
     "google-adk>=2.0.0",
     "fastmcp>=2.0.0",
     "python-gitlab>=4.9.0",
@@ -23,6 +24,7 @@ dependencies = [
 adk-flow-core = { path = "packages/adk-flow-core", editable = true }
 adk-flow-graph = { path = "packages/adk-flow-graph", editable = true }
 adk-flow-sandbox = { path = "packages/adk-flow-sandbox", editable = true }
+adk-flow-forge = { path = "packages/adk-flow-forge", editable = true }
 
 [project.optional-dependencies]
 dev = [
