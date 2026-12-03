@@ -214,6 +214,7 @@ class TestRedaction(FlowLoggingBase):
                 key_block=private_key,
                 payload={"api_key": "sk-123456789012345678901234", "note": "safe"},
                 worker_run_id=run_token,
+                stdout_excerpt=f"push rejected: {token_gh} (remote: {token_gl})",
             )
         raw = self.events_file("sec").read_text(encoding="utf-8")
         self.assertNotIn(token_gh, raw)
