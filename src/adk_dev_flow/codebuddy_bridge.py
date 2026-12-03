@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from adk_dev_flow import flow_logging
 from adk_dev_flow.subproc import run_subprocess_safe
-from adk_dev_flow.worktree_utils import strip_markdown_code_fence
+from adk_dev_flow.worktree_utils import build_worktree_subproc_env, strip_markdown_code_fence
 
 _GEMINI_TYPE_MAP: dict[str, str] = {
     "OBJECT": "object",
@@ -407,7 +407,7 @@ class CodeBuddyLlm(BaseLlm):
                     unwrapped_obj = _unwrap_schema_instance_payload(parsed_obj, json_schema)
                     if unwrapped_obj is not parsed_obj:
                         text = json.dumps(unwrapped_obj, ensure_ascii=False)
-                except Exception:
+                except (TypeError, ValueError):
                     parse_ok = False
                     text = json.dumps(
                         {
@@ -496,6 +496,36 @@ def validate_model_name(name: str | None) -> str | None:
     return trimmed
 
 
+def _ensure_monorepo_packages_src(worktree: Path, env: dict[str, str]) -> None:
+    """Ensure ``packages/*/src`` of the worktree are on PYTHONPATH.
+
+    Guards against a stale installed ``adk_flow_sandbox`` whose
+    ``build_worktree_subproc_env`` predates monorepo support: without this,
+    editable sub-packages resolve to main-repo sources instead of worktree
+    edits.  Inserted right after ``worktree/src`` to keep the documented
+    priority order (wt/src -> packages/*/src -> wt -> ...).
+    """
+    wt = Path(worktree).resolve()
+    packages_dir = wt / "packages"
+    if not packages_dir.is_dir():
+        return
+    pkg_srcs = [str(p.resolve()) for p in sorted(packages_dir.glob("*/src")) if p.is_dir()]
+    if not pkg_srcs:
+        return
+    sep = ";" if os.name == "nt" else ":"
+    parts = [p for p in env.get("PYTHONPATH", "").split(sep) if p]
+    missing = [s for s in pkg_srcs if s not in parts]
+    if not missing:
+        return
+    wt_src = str((wt / "src").resolve())
+    try:
+        idx = parts.index(wt_src) + 1
+    except ValueError:
+        idx = 0
+    parts[idx:idx] = missing
+    env["PYTHONPATH"] = sep.join(parts)
+
+
 async def run_codebuddy_worker(
     worktree: Path,
     prompt: str,
@@ -517,15 +547,10 @@ async def run_codebuddy_worker(
     # Prevent EADDRINUSE by unsetting inherited parent listening ports
     env.pop("PORT", None)
     env.pop("CODEBUDDY_PORT", None)
-    # Prioritize worktree sources in PYTHONPATH so editable installs resolve worktree edits
-    wt_src = worktree / "src"
-    py_candidates = [str(wt_src)] if wt_src.is_dir() else [str(worktree)]
-    if wt_src.is_dir():
-        py_candidates.append(str(worktree))
-    existing_py = env.get("PYTHONPATH", "")
-    if existing_py:
-        py_candidates.append(existing_py)
-    env["PYTHONPATH"] = (";" if os.name == "nt" else ":").join(py_candidates)
+    # Prioritize worktree sources (incl. monorepo packages/*/src) in PYTHONPATH
+    # so editable installs resolve worktree edits over main-repo stale sources.
+    env = build_worktree_subproc_env(worktree, env)
+    _ensure_monorepo_packages_src(worktree, env)
 
     binary_name = os.environ.get("CODEBUDDY_BIN", "codebuddy")
     resolved_bin = shutil.which(binary_name) or binary_name
@@ -633,7 +658,7 @@ async def run_codebuddy_worker(
                 duration_ms=duration_ms,
                 stdout_artifact=stdout_artifact or None,
                 stderr_artifact=stderr_artifact or None,
-                parsed_keys=sorted(str(key) for key in parsed.keys())[:20],
+                parsed_keys=sorted(str(key) for key in parsed)[:20],
                 changed_files_count=len(parsed.get("changed_files") or []),
                 summary_len=len(str(parsed.get("summary") or "")),
             )

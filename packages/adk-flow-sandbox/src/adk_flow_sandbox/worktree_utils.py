@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -7,9 +8,10 @@ import re
 import shlex
 import shutil
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from adk_flow_sandbox.guard import is_path_under, is_protected_path, strip_dot_slash
 from adk_flow_sandbox.subproc import run_subprocess_safe, run_subprocess_sync
@@ -98,7 +100,7 @@ def matches_test_code_sha256(test_code: str, expected_sha256: str) -> bool:
     candidates = (
         test_code.encode("utf-8"),
         normalized.encode("utf-8"),
-        f"{normalized}\n".encode("utf-8"),
+        f"{normalized}\n".encode(),
     )
     return any(compute_sha256_bytes(candidate) == expected_sha256 for candidate in candidates)
 
@@ -150,10 +152,8 @@ def parse_review_verdict_dict(raw_output: Any) -> dict[str, Any]:
 
     # Unwrap Pydantic / dataclass-like model instance
     if hasattr(payload, "model_dump") and callable(payload.model_dump):
-        try:
+        with contextlib.suppress(TypeError):
             payload = payload.model_dump()
-        except TypeError:
-            pass
 
     # Unwrap ADK Content / Event-like object
     if not isinstance(payload, (dict, str)):
@@ -337,6 +337,14 @@ def build_worktree_subproc_env(
     wt_src = wt / "src"
     if wt_src.is_dir():
         candidates.append(str(wt_src))
+    # Monorepo layout: prepend worktree sub-package sources (packages/*/src)
+    # so editable-installed sub-packages resolve worktree edits, not main-repo
+    # stale sources.
+    packages_dir = wt / "packages"
+    if packages_dir.is_dir():
+        for pkg_src in sorted(packages_dir.glob("*/src")):
+            if pkg_src.is_dir():
+                candidates.append(str(pkg_src))
     candidates.append(str(wt))
     for venv_root in (wt / ".venv", wt / "venv", wt / ".adk" / "cache" / "venv"):
         for sp in _find_venv_site_packages(venv_root):
@@ -480,7 +488,7 @@ def _resolve_worktree_gitdir(worktree: Path) -> Path | None:
             if content.startswith("gitdir:"):
                 raw_dir = Path(content.split("gitdir:", 1)[1].strip())
                 return raw_dir if raw_dir.is_absolute() else (worktree / raw_dir).resolve()
-        except Exception:
+        except OSError:
             return None
     return None
 
@@ -491,19 +499,15 @@ async def sanitize_worktree_state(worktree: Path) -> None:
         return
     index_lock = worktree / ".git" / "index.lock"
     if index_lock.is_file():
-        try:
+        with contextlib.suppress(OSError):
             index_lock.unlink()
-        except OSError:
-            pass
 
     actual_dir = _resolve_worktree_gitdir(worktree)
     if actual_dir is not None and actual_dir != (worktree / ".git"):
         wt_lock = actual_dir / "index.lock"
         if wt_lock.is_file():
-            try:
+            with contextlib.suppress(OSError):
                 wt_lock.unlink()
-            except OSError:
-                pass
 
 
 def _is_ephemeral_runtime_artifact(norm_path: str) -> bool:
@@ -519,9 +523,7 @@ def _is_ephemeral_runtime_artifact(norm_path: str) -> bool:
     if norm_path.endswith((".pyc", ".pyo", ".pyd")):
         return True
     filename = parts[-1]
-    if filename.startswith(".coverage") or filename in ("coverage.xml", ".coverage", "nosetests.xml"):
-        return True
-    return False
+    return bool(filename.startswith(".coverage") or filename in ("coverage.xml", ".coverage", "nosetests.xml"))
 
 
 async def audit_worktree_changes(
@@ -575,7 +577,7 @@ async def audit_worktree_changes(
             non_comments = [line for line in lines if line and not line.startswith("#")]
             if non_comments:
                 violations.append("检测到受保护配置篡改: 禁止修改或利用 .git/info/exclude 掩盖文件变更")
-        except Exception as exc:
+        except OSError as exc:
             violations.append(f"读取 .git/info/exclude 失败（fail-closed）: {exc}")
 
     # Check for git index evasion flags (assume-unchanged 'h', skip-worktree 'S'/'s', 'm')
