@@ -3,17 +3,30 @@ type: ArchitectureDoc
 title: '模块化拆分进度'
 status: active
 component: modularization
-date: '2026-12-01'
+date: '2026-12-03'
 code_refs:
   - packages/adk-flow-core
-  - src/adk_dev_flow/state_store.py
-  - src/adk_dev_flow/models.py
+  - packages/adk-flow-graph
+  - packages/adk-flow-sandbox
   - src/adk_dev_flow/__init__.py
 ---
 
 # 模块化拆分进度
 
-## 进行中
+## 已完成
+
+### adk-flow-sandbox (packages/adk-flow-sandbox)
+
+**接口契约**（`protocols.py`）：
+- `SandboxManagerProtocol`：`audit_changes` / `sanitize` / `sync_dependencies`
+
+**内容**：
+- `worktree_utils`、`guard`、`subproc` 已迁入本包。
+- `SandboxManager` 是对审计、清理、依赖同步的薄门面。
+- 主包三个模块改为重新导出。
+- 无对 core / graph 的依赖。
+- 基础测试覆盖路径策略、依赖规格拒绝、哈希稳定、白名单外改动审计。
+- 数据边界见 `docs/sandbox-flow.md`。
 
 ### adk-flow-graph (packages/adk-flow-graph) — 实现已迁移
 
@@ -27,8 +40,6 @@ code_refs:
 - 无对 `adk-flow-core` 的硬依赖。
 - 已添加基础测试（危险调用检测、语法错误、Protocol isinstance、analyze_impact）。
 - **小清理（2026-12-02）**：Protocol docstring 已更新为“实现在本包”；`audit_ast_diff` 仅从 `ast_graph` 导出，不再放在 `protocols.py`；README 注明 okf 为可选依赖。
-
-## 已完成
 
 ### adk-flow-core (packages/adk-flow-core) — 稳定可用
 
@@ -64,11 +75,12 @@ code_refs:
 
 - `docs/graph-flow.md`：已补充 Graph 模块数据流、数据边界、与 core 的接口关系，以及建议的 `CodeGraphProtocol`。
 - `docs/core-data-flow.md`：已标注 StateStore / SpecContract 迁移至 `packages/adk-flow-core`。
-- `docs/cpg-cas-architecture.md`：仍描述当前实现细节，提取 graph 包后需同步路径。
+- `docs/sandbox-flow.md`：Sandbox 数据边界与 `SandboxManagerProtocol`。
+- `docs/cpg-cas-architecture.md`：仍描述当前实现细节，路径尚未改到 `packages/adk-flow-graph`。
 - core 包自身 `README.md` 已包含独立使用说明与 helpers 示例。
 
 ## 下一步
 
-1. 提取 `adk-flow-graph`（CodeGraph / AST / impact / audit_ast_diff）
-2. 正式声明 `CodeGraphProtocol`
-3. 同步更新相关文档中的模块路径
+1. 提取 `adk-flow-forge`（GitHub / GitLab 客户端）
+2. 编排层改为通过 Protocol 组装 core / graph / sandbox / forge
+3. 同步 `docs/cpg-cas-architecture.md` 中的实现路径
