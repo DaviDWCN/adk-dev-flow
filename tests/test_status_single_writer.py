@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from adk_dev_flow.state_store import StateStore
-from adk_dev_flow.workflow import _escalate_run, _transition_or_update
+from adk_dev_flow.workflow import _escalate_run, _git, _transition_or_update
 
 
 class TestStatusSingleWriter(unittest.TestCase):
@@ -60,3 +63,22 @@ class TestStatusSingleWriter(unittest.TestCase):
         changed = _escalate_run(self.store, "live", last_error_log="audit failed")
         self.assertTrue(changed)
         self.assertEqual(self.store.get_run("live")["status"], "ESCALATED")
+
+
+class TestFlowGitIdentity(unittest.IsolatedAsyncioTestCase):
+    async def test_commit_succeeds_without_configured_identity(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        (repo / "a.txt").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+        empty = repo / "empty-gitconfig"
+        empty.write_text("", encoding="utf-8")
+        with patch.dict(
+            os.environ,
+            {"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_SYSTEM": str(empty)},
+            clear=False,
+        ):
+            res = await _git(["commit", "-m", "lock acceptance test"], repo)
+        self.assertEqual(res.returncode, 0, res.stderr)

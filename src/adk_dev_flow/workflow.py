@@ -131,9 +131,22 @@ def assemble_diff_blocks(
     return diff_text, diff_truncated, truncated_files
 
 
+# Machine-generated commits must not depend on the operator's git config.
+# GitHub-hosted runners have no user.name or user.email.
+_FLOW_GIT_IDENTITY = (
+    "-c",
+    "user.name=ADK Dev Flow",
+    "-c",
+    "user.email=adk-dev-flow@localhost",
+)
+
+
 async def _git(cmd: list[str], cwd: Path, timeout_sec: float | None = None) -> CommandResult:
     effective_timeout = get_git_timeout_sec() if timeout_sec is None else timeout_sec
-    return await run_subprocess_safe(["git", *cmd], cwd=cwd, timeout_sec=effective_timeout)
+    argv = list(cmd)
+    if argv and argv[0] == "commit" and not any(part.startswith("user.email=") for part in argv):
+        argv = [*_FLOW_GIT_IDENTITY, *argv]
+    return await run_subprocess_safe(["git", *argv], cwd=cwd, timeout_sec=effective_timeout)
 
 
 def enforce_deterministic_verdict_guard(
