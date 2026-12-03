@@ -1,0 +1,7 @@
+target-version = "py311"
+line-length = 100
+force-exclude = true
+exclude = ["*.yml", "*.yaml", "*.toml"]
+
+[lint]
+select = ["E4", "E7", "E9", "F821", "F822", "ASYNC221"]
