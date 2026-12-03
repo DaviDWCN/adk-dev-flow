@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -172,3 +175,56 @@ def test_blind_update_cannot_leave_closed_status(tmp_repo: Path) -> None:
     store.create_run("open")
     store.update_run("open", status="RUNNING")
     assert store.get_run("open")["status"] == "RUNNING"
+
+
+def test_update_run_keeps_abort_committed_while_its_write_waits(tmp_repo: Path) -> None:
+    """The closed-status guard is the UPDATE itself, not a SELECT before it.
+
+    Another connection holds ABORTED uncommitted. The late writer blocks on
+    that lock, then runs. A prior SELECT would still have seen VERIFYING and
+    the following UPDATE would reopen the run.
+    """
+    store = StateStore(tmp_repo)
+    store.create_run("race")
+    store.update_run("race", status="VERIFYING")
+
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_abort() -> None:
+        conn = sqlite3.connect(store.db_path, timeout=10)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE runs SET status = 'ABORTED' WHERE run_id = 'race'")
+            holding.set()
+            assert release.wait(5), "late writer did not arrive"
+            conn.commit()
+        finally:
+            conn.close()
+
+    holder = threading.Thread(target=hold_abort)
+    holder.start()
+    assert holding.wait(5)
+
+    errors: list[BaseException] = []
+
+    def late_write() -> None:
+        try:
+            store.update_run("race", status="ESCALATED", last_error_log="late writer")
+        except BaseException as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=late_write)
+    writer.start()
+    time.sleep(0.3)
+    release.set()
+    writer.join(5)
+    holder.join(5)
+
+    assert not writer.is_alive()
+    assert not holder.is_alive()
+    assert errors == []
+    row = store.get_run("race")
+    assert row["status"] == "ABORTED"
+    assert row["last_error_log"] == "late writer"

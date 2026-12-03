@@ -30,23 +30,44 @@ from adk_dev_flow.workflow import (
 from adk_dev_flow.worktree_utils import compute_sha256_bytes, matches_test_code_sha256
 
 
-def _wait_for_cancelled_task(task: asyncio.Task[Any]) -> None:
-    """Wait out a cancelled task when this thread is not already inside a loop.
+def _cancel_task_and_wait(task: asyncio.Task[Any], timeout: float = 5.0) -> None:
+    """Cancel a task and, from any other thread, wait until it finishes.
 
-    flow_unlock is synchronous. Inside the MCP loop, blocking would deadlock
-    the same loop the task needs in order to notice cancellation. A late status
-    write is refused by the store once the run is ABORTED or MR_READY.
+    The task is bound to the loop that created it. Cancelling it from another
+    thread is not thread-safe, and asyncio.run cannot wait on it. On the
+    task's own loop this only requests cancellation: waiting there would
+    deadlock the loop the task needs in order to stop. The caller then writes
+    status with a CAS. From any other thread the cancel and the done callback
+    are scheduled on that loop, and this call blocks until the task finishes
+    or the timeout expires.
     """
+    if task.done():
+        return
+    loop = task.get_loop()
     try:
-        asyncio.get_running_loop()
+        running = asyncio.get_running_loop()
     except RuntimeError:
-        pass
-    else:
+        running = None
+    if running is loop:
+        task.cancel()
         return
+    finished = threading.Event()
+
+    def _mark_done(_task: asyncio.Task[Any]) -> None:
+        finished.set()
+
+    def _cancel_on_loop() -> None:
+        if task.done():
+            finished.set()
+            return
+        task.add_done_callback(_mark_done)
+        task.cancel()
+
     try:
-        asyncio.run(asyncio.wait_for(asyncio.shield(task), timeout=5.0))
-    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+        loop.call_soon_threadsafe(_cancel_on_loop)
+    except RuntimeError:
         return
+    finished.wait(timeout)
 
 
 _RUNTIME_PACKAGE_DIR = Path(__file__).resolve().parent
@@ -1156,8 +1177,7 @@ class FlowService:
         if target_id:
             task = self.bg_tasks.pop(target_id, None)
             if task and not task.done():
-                task.cancel()
-                _wait_for_cancelled_task(task)
+                _cancel_task_and_wait(task)
             run = store.get_run(target_id)
             if run and run["status"] in ACTIVE_STATUSES:
                 target_status = "ESCALATED" if is_valid_transition(run["status"], "ESCALATED") else "ABORTED"

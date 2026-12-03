@@ -26,7 +26,7 @@ from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relat
 from adk_dev_flow.models import PreCriticReport, ReviewVerdict, SpecContract
 from adk_dev_flow.mutation import evaluate_test_against_mutants
 from adk_dev_flow.providers import get_worker_provider
-from adk_dev_flow.state_store import StateStore
+from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore
 from adk_dev_flow.subproc import CommandResult, no_window_kwargs, run_subprocess_safe, run_subprocess_sync
 from adk_dev_flow.worktree_utils import (
     _is_ephemeral_runtime_artifact,
@@ -131,8 +131,7 @@ def assemble_diff_blocks(
     return diff_text, diff_truncated, truncated_files
 
 
-# Machine-generated commits must not depend on the operator's git config.
-# GitHub-hosted runners have no user.name or user.email.
+# Used only when git cannot resolve an author. A configured identity is left alone.
 _FLOW_GIT_IDENTITY = (
     "-c",
     "user.name=ADK Dev Flow",
@@ -141,11 +140,22 @@ _FLOW_GIT_IDENTITY = (
 )
 
 
+async def _git_identity_resolves(cwd: Path) -> bool:
+    """True when git can already name both the author and the committer."""
+    timeout = get_git_timeout_sec()
+    for variable in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        res = await run_subprocess_safe(["git", "var", variable], cwd=cwd, timeout_sec=timeout)
+        if res.returncode != 0 or not res.stdout.strip():
+            return False
+    return True
+
+
 async def _git(cmd: list[str], cwd: Path, timeout_sec: float | None = None) -> CommandResult:
     effective_timeout = get_git_timeout_sec() if timeout_sec is None else timeout_sec
     argv = list(cmd)
     if argv and argv[0] == "commit" and not any(part.startswith("user.email=") for part in argv):
-        argv = [*_FLOW_GIT_IDENTITY, *argv]
+        if not await _git_identity_resolves(cwd):
+            argv = [*_FLOW_GIT_IDENTITY, *argv]
     return await run_subprocess_safe(["git", *argv], cwd=cwd, timeout_sec=effective_timeout)
 
 
@@ -1193,10 +1203,11 @@ def _transition_or_update(
     new_status: str,
     **fields: Any,
 ) -> None:
-    """CAS when the current status is one of the expected sources.
+    """CAS from the expected statuses, or from the status just observed.
 
-    Closed runs (ABORTED, MR_READY) keep their status. Other unexpected
-    statuses still accept a direct write so unit tests can drive a single node.
+    A missed CAS means the row moved after the read. new_status from that
+    snapshot is not written. A status outside the expected set still moves
+    when it is still that status, so a single-node test can enter one node.
     """
     current = store.get_run(run_id)
     cur_status = current.get("status") if current else None
@@ -1208,12 +1219,21 @@ def _transition_or_update(
             enforce_matrix=True,
             **fields,
         )
-        if ok:
-            return
-    if cur_status in ("ABORTED", "MR_READY"):
+        if not ok:
+            _remember_without_status(store, run_id, fields)
+        return
+    if cur_status is None or cur_status in CLOSED_STATUSES:
         _remember_without_status(store, run_id, fields)
         return
-    store.update_run(run_id, status=new_status, **fields)
+    ok = store.transition_run(
+        run_id,
+        expected_statuses=(cur_status,),
+        new_status=new_status,  # type: ignore[arg-type]
+        enforce_matrix=False,
+        **fields,
+    )
+    if not ok:
+        _remember_without_status(store, run_id, fields)
 
 
 def build_dev_workflow(

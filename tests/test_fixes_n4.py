@@ -91,6 +91,59 @@ class TestFixesN4(unittest.IsolatedAsyncioTestCase):
         marker = self.store.read_active_marker()
         self.assertEqual(marker["active_run_ids"], ["run-b"])
 
+    async def test_unlock_wait_does_not_block_on_its_own_loop(self) -> None:
+        import asyncio
+        import time
+
+        from adk_dev_flow.mcp_server import _cancel_task_and_wait
+
+        async def _work() -> None:
+            await asyncio.sleep(30)
+
+        task = asyncio.create_task(_work())
+        started = time.monotonic()
+        _cancel_task_and_wait(task, timeout=5.0)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(task.done())
+        await asyncio.sleep(0)
+        self.assertTrue(task.done())
+
+    async def test_unlock_wait_joins_a_task_from_another_thread(self) -> None:
+        import asyncio
+        import threading
+
+        from adk_dev_flow.mcp_server import _cancel_task_and_wait
+
+        started = asyncio.Event()
+
+        async def _work() -> None:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                raise
+
+        task = asyncio.create_task(_work())
+        await started.wait()
+        box: dict[str, bool] = {}
+
+        def _other() -> None:
+            _cancel_task_and_wait(task, timeout=2.0)
+            box["done"] = task.done()
+
+        thread = threading.Thread(target=_other)
+        thread.start()
+        for _ in range(400):
+            if not thread.is_alive():
+                break
+            await asyncio.sleep(0.01)
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(box.get("done"))
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
 
 if __name__ == "__main__":
     unittest.main()
