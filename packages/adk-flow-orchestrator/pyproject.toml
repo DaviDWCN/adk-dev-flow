@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "adk-flow-orchestrator"
+version = "0.1.0"
+description = "Compose adk-flow core, graph, sandbox, and forge"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "adk-flow-core",
+    "adk-flow-graph",
+    "adk-flow-sandbox",
+    "adk-flow-forge",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/adk_flow_orchestrator"]
+
+[tool.uv.sources]
+adk-flow-core = { path = "../adk-flow-core", editable = true }
+adk-flow-graph = { path = "../adk-flow-graph", editable = true }
+adk-flow-sandbox = { path = "../adk-flow-sandbox", editable = true }
+adk-flow-forge = { path = "../adk-flow-forge", editable = true }

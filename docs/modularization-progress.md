@@ -9,12 +9,25 @@ code_refs:
   - packages/adk-flow-graph
   - packages/adk-flow-sandbox
   - packages/adk-flow-forge
+  - packages/adk-flow-orchestrator
   - src/adk_dev_flow/__init__.py
 ---
 
 # 模块化拆分进度
 
 ## 已完成
+
+### adk-flow-orchestrator (packages/adk-flow-orchestrator)
+
+**接口契约**（`protocols.py`）：
+- `OrchestratorProtocol`：`open_run` / `lock_spec` / `analyze` / `audit_worktree` / `close`
+
+**内容**：
+- `DevPipeline` 组装 core、graph、sandbox、forge，不重写它们的规则。
+- `offline_pipeline` 固定使用 `NullGitForge`。
+- 不依赖 Google ADK。完整八步流程仍在主包 `workflow.py`。
+- 主包 `pipeline.py` 重新导出。
+- 数据边界见 `docs/orchestrator-flow.md`。
 
 ### adk-flow-forge (packages/adk-flow-forge)
 
@@ -90,11 +103,12 @@ code_refs:
 - `docs/graph-flow.md`：已补充 Graph 模块数据流、数据边界、与 core 的接口关系，以及建议的 `CodeGraphProtocol`。
 - `docs/core-data-flow.md`：已标注 StateStore / SpecContract 迁移至 `packages/adk-flow-core`。
 - `docs/sandbox-flow.md`：Sandbox 数据边界与 `SandboxManagerProtocol`。
+- `docs/orchestrator-flow.md`：编排层如何调用四个包。
 - `docs/forge-flow.md`：Forge 数据边界与 `GitForgeProtocol`。
 - `docs/cpg-cas-architecture.md`：仍描述当前实现细节，路径尚未改到 `packages/adk-flow-graph`。
 - core 包自身 `README.md` 已包含独立使用说明与 helpers 示例。
 
 ## 下一步
 
-1. 编排层改为通过 Protocol 组装 core / graph / sandbox / forge
+1. 让 `workflow.py` 的八步流程改为调用 `DevPipeline`，而不是直接 import 各包的具体函数
 2. 同步 `docs/cpg-cas-architecture.md` 中的实现路径
