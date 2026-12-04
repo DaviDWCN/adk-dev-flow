@@ -450,6 +450,7 @@ class TestMcpLayer(unittest.IsolatedAsyncioTestCase):
         with mock.patch("sys.stdout", guard):
             async with Client(mcp) as client:
                 await client.call_tool("flow_status", {"run_id": "mcp1"})
+                await client.call_tool("flow_dispatch", {"run_id": "mcp1"})
                 logs = await client.call_tool(
                     "flow_logs", {"run_id": "mcp1", "event": "worker.round"}
                 )
@@ -460,10 +461,12 @@ class TestMcpLayer(unittest.IsolatedAsyncioTestCase):
 
         run_records = _read_events(self.repo, "mcp1")
         tool_calls = [rec for rec in run_records if rec["event"] == "tool.call"]
-        self.assertTrue(tool_calls, "tool.call must land in the run file when run_id is bound")
         by_tool = {rec["data"]["tool"]: rec for rec in tool_calls}
-        self.assertIn("flow_status", by_tool)
-        self.assertTrue(by_tool["flow_status"]["data"]["ok"])
+        # issue #29: healthy flow_status polls are filtered at INFO; the write
+        # tool flow_dispatch must still land (its error-dict reply is ok=True).
+        self.assertNotIn("flow_status", by_tool)
+        self.assertIn("flow_dispatch", by_tool)
+        self.assertTrue(by_tool["flow_dispatch"]["data"]["ok"])
 
         logs_data = getattr(logs, "data", None) or json.loads(logs.content[0].text)
         self.assertEqual(logs_data["total"], 1)
