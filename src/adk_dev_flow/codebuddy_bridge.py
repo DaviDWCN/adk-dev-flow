@@ -213,17 +213,23 @@ def _extract_json_substring(text: str) -> str:
         except json.JSONDecodeError:
             pass
 
+    # Mixed "前置解释 + 末尾 JSON" output (issue #28): prefer the LAST valid
+    # dict object — the worker receipt is conventionally the final one, while
+    # earlier dicts are usually format examples quoted in the prose.
     decoder = json.JSONDecoder()
+    last_valid: str | None = None
     pos = cleaned.find("{")
     while pos != -1:
         try:
             obj, obj_end = decoder.raw_decode(cleaned, pos)
             if isinstance(obj, dict):
-                return cleaned[pos:obj_end]
+                last_valid = cleaned[pos:obj_end]
         except json.JSONDecodeError:
             pass
         pos = cleaned.find("{", pos + 1)
 
+    if last_valid is not None:
+        return last_valid
     return cleaned
 
 
@@ -694,6 +700,11 @@ async def run_codebuddy_worker(
     try:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
+            # issue #28: real worker receipts sometimes use `files_changed`;
+            # normalize to `changed_files` so the log count and downstream
+            # repair hints see the actual list (verify still audits physically).
+            if "changed_files" not in parsed and isinstance(parsed.get("files_changed"), list):
+                parsed["changed_files"] = parsed["files_changed"]
             flow_logging.emit(
                 "worker.round",
                 outcome="ok",

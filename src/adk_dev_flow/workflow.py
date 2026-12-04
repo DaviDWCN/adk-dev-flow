@@ -1606,6 +1606,15 @@ def build_dev_workflow(
         if okf_rules:
             prompt += okf_rules
 
+        # issue #28: real runs returned free Markdown 13/14 times — pin the
+        # receipt contract at the very end of the prompt so the final JSON
+        # code block parses as a structured receipt.
+        prompt += (
+            "\n\n### 完成回执格式（收尾必须输出）:\n"
+            "完成后，在回复末尾输出一个 JSON 代码块作为结构化回执：\n"
+            '```json\n{"changed_files": ["相对路径/改动文件.py"], "summary": "一句话完成摘要"}\n```'
+        )
+
         provider = get_worker_provider()
         # Worker turn budget applies to every run (discovery-type tasks on a
         # cheap model spend a small budget on reverse-engineering and exit
