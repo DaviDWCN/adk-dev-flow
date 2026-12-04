@@ -276,6 +276,7 @@ uv run adk web src --port 8000
 | `ADK_LINT_CMD` | 自动探测 | 静态检查命令；支持 `{paths}` 占位符，替换为过滤后的 lint 目标（仅保留 `allowed_paths` 中实际存在的目录与 `.py`/`.pyi` 文件；含空格的路径自动加引号，为空时回退 `.`）；未配置时同样只对这些 `.py`/`.pyi` 文件与目录探测 worktree 与仓库根的 `.venv`、`uv run`、`PATH`。没有这些文件，或探测后仍没有 `ruff` 时跳过，不把「找不到二进制」记成验收失败；设为 `skip` 可跳过 |
 | `ADK_TEST_CMD` | 自动探测 | 验收测试命令模板（支持 `{test_path}` 占位符），探测顺序同上 |
 | `ADK_REGRESSION_CMD` | 空 | 可选全量回归/覆盖率门禁；支持 `{test_path}` 与 `{impacted_tests}` 占位符——后者展开为 Pre-Lock 影响面推导的受影响测试集（剔除验收测试本体与不存在文件，`ADK_REGRESSION_MAX_FILES` 限上限，默认 20、`0` 不限），集合为空时安全跳过回归而非空参运行（issue #30） |
+| `ADK_REGRESSION_MAX_FILES` | `20` | `{impacted_tests}` 展开的受影响测试数上限（`0` 不限） |
 | `ADK_VERIFY_TIMEOUT` | `180` | lint、验收测试、回归命令的单次执行超时（秒） |
 | `ADK_GIT_TIMEOUT` | `60` | 流水线内 git 命令的执行超时（秒） |
 | `ADK_MAX_DIFF_CHARS` | `12000` | 只读 Critic 审查（对 `locked_test_commit_sha..HEAD` 逐文件计算）Diff 组装的字符预算上限（由 `assemble_diff_blocks` 读取） |
