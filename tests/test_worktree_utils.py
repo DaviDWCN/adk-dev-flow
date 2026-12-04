@@ -136,7 +136,13 @@ class TestWorktreeUtils(unittest.IsolatedAsyncioTestCase):
             cmd = resolve_tool_command(
                 "pytest", ["-q", "tests/test_a.py"], worktree=worktree, repo_root=repo_root
             )
-            self.assertEqual(cmd, [str(fake_pytest), "-q", "tests/test_a.py"])
+            # resolve_tool_command hands back a fully resolved path; resolve the
+            # expectation the same way so Windows 8.3 short temp dirs (RUNNER~1
+            # vs runneradmin on CI) compare equal to their long form (issue #33).
+            self.assertEqual(
+                [str(Path(cmd[0]).resolve()), *cmd[1:]],
+                [str(Path(fake_pytest).resolve()), "-q", "tests/test_a.py"],
+            )
 
             # Explicit override with placeholder
             cmd_override = resolve_tool_command(
