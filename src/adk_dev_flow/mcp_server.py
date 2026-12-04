@@ -77,6 +77,12 @@ def _cancel_task_and_wait(task: asyncio.Task[Any], timeout: float = 5.0) -> None
 
 _RUNTIME_PACKAGE_DIR = Path(__file__).resolve().parent
 
+# Read-only poll tools callers fire every few seconds (issue #29): healthy
+# calls at INFO would flood per-run events.jsonl (64% of records on real
+# runs). They are recorded only at DEBUG level; failures and write tools
+# always stay at INFO.
+_POLL_TOOLS = frozenset({"flow_status", "flow_active_runs", "flow_logs", "flow_list"})
+
 
 class FlowToolLogMiddleware(Middleware):
     """Record every MCP tool call with duration and outcome (issue #17).
@@ -111,6 +117,14 @@ class FlowToolLogMiddleware(Middleware):
                 raise
             finally:
                 try:
+                    level = logging.INFO
+                    if (
+                        error is None
+                        and tool_name in _POLL_TOOLS
+                        and logging.getLogger(flow_logging.LOG_NS).getEffectiveLevel()
+                        > logging.DEBUG
+                    ):
+                        level = logging.DEBUG  # healthy poll: visible only at ADK_LOG_LEVEL=DEBUG
                     fields: dict[str, Any] = {
                         "tool": tool_name,
                         "args": args,
@@ -119,7 +133,7 @@ class FlowToolLogMiddleware(Middleware):
                     }
                     if error:
                         fields["error"] = error
-                    flow_logging.emit("tool.call", **fields)
+                    flow_logging.emit("tool.call", level=level, **fields)
                 except Exception:
                     pass
 

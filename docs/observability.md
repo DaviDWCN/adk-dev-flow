@@ -71,7 +71,7 @@ FlowToolLogMiddleware (FastMCP) ─────┘                    └→ std
 | event | 埋点 | 关键字段 |
 |---|---|---|
 | `server.start` | `FlowService.__init__` | pid、recovered_runs、log_health |
-| `tool.call` | FastMCP 中间件 | tool、args、duration_ms、ok/error |
+| `tool.call` | FastMCP 中间件 | tool、args、duration_ms、ok/error。**降噪（issue #29）**：只读轮询工具（`flow_status`/`flow_active_runs`/`flow_logs`/`flow_list`）的健康调用降为 DEBUG——仅 `ADK_LOG_LEVEL=DEBUG` 时落盘；调用失败与全部写操作工具在 INFO 下 100% 记录 |
 | `run.start` | 两个 workflow 入口 | session_id、attempt、human_hint、config 快照 |
 | `node.end` / `node.error` | `FlowLogPlugin.on_event_callback` | node_path、输出摘要、error_code/message |
 | `run.crash` | `execute_workflow_run` except | 完整 traceback |

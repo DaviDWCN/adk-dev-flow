@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import warnings
 import unittest
 from pathlib import Path
@@ -470,6 +471,111 @@ class TestMcpLayer(unittest.IsolatedAsyncioTestCase):
 
         timeline_data = getattr(timeline, "data", None) or json.loads(timeline.content[0].text)
         self.assertIn("worker.round", timeline_data["timeline"])
+
+
+class TestPollNoiseFilter(unittest.IsolatedAsyncioTestCase):
+    """Issue #29: healthy read-only polls stay out of per-run logs at INFO."""
+
+    def setUp(self) -> None:
+        import subprocess
+        import tempfile
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=Tester", "-c", "user.email=t@e.com", *args],
+                capture_output=True, text=True, check=True,
+            )
+            return res.stdout.strip()
+
+        self._tmp_ctx = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp_ctx.name) / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-b", "main")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "__init__.py").write_text("", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "baseline")
+
+        self._saved_log_env = {
+            key: os.environ.get(key)
+            for key in list(os.environ)
+            if key.startswith("ADK_LOG_")
+        }
+        for key in self._saved_log_env:
+            os.environ.pop(key, None)
+        flow_logging.reset_logging_state()
+        flow_logging.setup_logging(self.repo)
+        self.addCleanup(self._tmp_ctx.cleanup)
+        self.addCleanup(flow_logging.reset_logging_state)
+        self.addCleanup(self._restore_log_env)
+
+    def _restore_log_env(self) -> None:
+        for key, value in self._saved_log_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _tool_calls(self, run_id: str) -> list[dict]:
+        path = self.repo / ".adk" / "logs" / "runs" / run_id / "events.jsonl"
+        if not path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line)["event"] == "tool.call"
+        ]
+
+    async def _client_session(self):
+        from fastmcp import Client
+        from adk_dev_flow.mcp_server import create_mcp_server
+
+        mcp, _ = create_mcp_server(repo_root=self.repo)
+        return Client(mcp)
+
+    async def test_info_level_silences_healthy_polls_but_keeps_write_tools(self) -> None:
+        from adk_dev_flow.state_store import StateStore
+
+        StateStore(self.repo).create_run("poll1")
+        client = await self._client_session()
+        async with client:
+            await client.call_tool("flow_status", {"run_id": "poll1"})
+            await client.call_tool("flow_status", {"run_id": "poll1"})
+            await client.call_tool("flow_dispatch", {"run_id": "poll1"})  # write tool
+        calls = self._tool_calls("poll1")
+        self.assertEqual(
+            [rec["data"]["tool"] for rec in calls],
+            ["flow_dispatch"],
+            "healthy flow_status polls must not land at INFO; write tools must",
+        )
+
+    async def test_failed_call_still_recorded_at_info(self) -> None:
+        from adk_dev_flow.state_store import StateStore
+
+        StateStore(self.repo).create_run("poll2")
+        client = await self._client_session()
+        async with client:
+            try:
+                await client.call_tool("no_such_tool", {"run_id": "poll2"})
+            except Exception:
+                pass  # server-side failure; the middleware must have recorded it
+        calls = self._tool_calls("poll2")
+        self.assertTrue(calls)
+        self.assertEqual(calls[0]["data"]["tool"], "no_such_tool")
+        self.assertFalse(calls[0]["data"]["ok"])
+
+    async def test_debug_level_records_healthy_polls(self) -> None:
+        from adk_dev_flow.state_store import StateStore
+
+        flow_logging.reset_logging_state()
+        os.environ["ADK_LOG_LEVEL"] = "DEBUG"
+        flow_logging.setup_logging(self.repo)
+        StateStore(self.repo).create_run("poll3")
+        client = await self._client_session()
+        async with client:
+            await client.call_tool("flow_status", {"run_id": "poll3"})
+        calls = self._tool_calls("poll3")
+        self.assertEqual([rec["data"]["tool"] for rec in calls], ["flow_status"])
 
 
 if __name__ == "__main__":
