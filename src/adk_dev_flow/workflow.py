@@ -390,6 +390,56 @@ def _resolve_pytest_fallback(cmd: list[str] | None, default_args: list[str]) -> 
     return cmd
 
 
+def build_impacted_tests_arg(
+    worktree: Path,
+    impact_payload: Any,
+    acceptance_test_path: str,
+    max_files: int = 20,
+) -> str:
+    """Space-joined quoted test list for the ``{impacted_tests}`` placeholder (issue #30).
+
+    从 Pre-Lock 的 impact 载荷读取 ``impacted_test_files``（兼容嵌套 ``impact``
+    与顶层扁平结构），剔除验收测试本身与当前 worktree 中不存在的文件，带空白
+    的路径加引号。返回空串表示无受影响测试可回归。
+    """
+    payload = impact_payload if isinstance(impact_payload, dict) else {}
+    nested = payload.get("impact")
+    sources: list[dict[str, Any]] = [payload]
+    if isinstance(nested, dict):
+        sources.append(nested)
+    files: list[str] = []
+    for source in sources:
+        raw = source.get("impacted_test_files")
+        if isinstance(raw, list) and raw:
+            files = [str(item) for item in raw if isinstance(item, str)]
+            break
+    norm_test = strip_dot_slash(acceptance_test_path)
+    seen: set[str] = set()
+    out: list[str] = []
+    for rel in files:
+        rel = strip_dot_slash(rel)
+        if not rel or rel == norm_test or rel in seen:
+            continue
+        if not (worktree / rel).is_file():
+            continue
+        seen.add(rel)
+        out.append(f'"{rel}"' if any(ch.isspace() for ch in rel) else rel)
+        if 0 < max_files <= len(out):
+            break
+    return " ".join(out)
+
+
+def _regression_max_files() -> int:
+    """ADK_REGRESSION_MAX_FILES caps the {impacted_tests} expansion; 0 = unlimited."""
+    raw = os.environ.get("ADK_REGRESSION_MAX_FILES", "").strip()
+    if not raw:
+        return 20
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 20
+
+
 def parse_pre_critic_report_dict(raw_output: Any) -> dict[str, Any]:
     """Fail-closed parser for Step 3 PreCriticReport outputs."""
     from adk_dev_flow.worktree_utils import strip_markdown_code_fence
@@ -1796,16 +1846,37 @@ def build_dev_workflow(
             # Optional full regression / coverage gate matching CI.
             regression_override = os.environ.get("ADK_REGRESSION_CMD")
             if not failure_sections and regression_override:
-                reg_cmd = resolve_tool_command(
-                    "pytest",
-                    ["-q"],
-                    worktree=worktree,
-                    repo_root=repo_root,
-                    env_override=regression_override,
-                    placeholder_vars={"test_path": spec.acceptance_test_path},
-                )
-                if reg_cmd is not None:
-                    reg_cmd = _resolve_pytest_fallback(reg_cmd, ["-q"])
+                # issue #30: {impacted_tests} expands to the Pre-Lock impact
+                # regression set; an empty set safely skips instead of running
+                # pytest with a blank arg list. Commands without the placeholder
+                # behave exactly as before.
+                wants_impacted = "{impacted_tests}" in regression_override
+                reg_placeholder_vars: dict[str, str] = {"test_path": spec.acceptance_test_path}
+                skip_regression = False
+                if wants_impacted:
+                    prelock_payload = store.get_prelock_data(run_id)
+                    impacted_arg = build_impacted_tests_arg(
+                        worktree,
+                        prelock_payload.get("impact_analysis"),
+                        spec.acceptance_test_path,
+                        max_files=_regression_max_files(),
+                    )
+                    if impacted_arg:
+                        reg_placeholder_vars["impacted_tests"] = impacted_arg
+                    else:
+                        skip_regression = True
+                reg_cmd = None
+                if not skip_regression:
+                    reg_cmd = resolve_tool_command(
+                        "pytest",
+                        [] if wants_impacted else ["-q"],
+                        worktree=worktree,
+                        repo_root=repo_root,
+                        env_override=regression_override,
+                        placeholder_vars=reg_placeholder_vars,
+                    )
+                    if reg_cmd is not None:
+                        reg_cmd = _resolve_pytest_fallback(reg_cmd, [] if wants_impacted else ["-q"])
                 if reg_cmd is not None:
                     try:
                         reg_res = await run_subprocess_safe(
