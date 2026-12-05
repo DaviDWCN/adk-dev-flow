@@ -2317,14 +2317,111 @@ class CodeGraph:
             "impacted_tests_info": impacted_tests_info,
         }
 
-    def get_upstream_skeletons(self, target_paths_or_symbols: list[str]) -> dict[str, str]:
-        """Extract read-only type skeletons for upstream modules imported by the targets."""
+    def rank_files_personalized(
+        self,
+        seed_paths: Sequence[str],
+        *,
+        damping: float = 0.85,
+        iterations: int = 20,
+    ) -> dict[str, float]:
+        """Rank repository files via Personalized PageRank seeded from *seed_paths*."""
+        nodes = sorted(self.file_index.keys())
+        if not nodes:
+            return {}
+
+        seed_set: set[str] = set()
+        for raw_target in seed_paths:
+            norm = raw_target.strip().replace("\\", "/").rstrip("/")
+            if not norm:
+                continue
+            for cand in nodes:
+                if cand == norm or cand.startswith(f"{norm}/") or cand.endswith(f"/{norm}"):
+                    seed_set.add(cand)
+            if not seed_set:
+                if norm in self._qualified_aliases:
+                    seed_set.add(self.qualified_symbol_to_file[self._qualified_aliases[norm]])
+                elif norm in self.symbol_to_files:
+                    seed_set.update(self.symbol_to_files[norm])
+        seed_set &= set(nodes)
+        if not seed_set:
+            seed_set = set(nodes)
+
+        seed_weight = 1.0 / len(seed_set)
+        personalization = {n: (seed_weight if n in seed_set else 0.0) for n in nodes}
+
+        adj: dict[str, dict[str, float]] = {n: {} for n in nodes}
+        for u, info in self.file_index.items():
+            for imp in info.internal_imports:
+                if imp in adj and imp != u:
+                    adj[u][imp] = adj[u].get(imp, 0.0) + 2.0
+                    adj[imp][u] = adj[imp].get(u, 0.0) + 1.0
+
+        for target_sym, callers in self.reverse_symbol_calls.items():
+            callee_file = self.qualified_symbol_to_file.get(target_sym) or self.symbol_to_file.get(target_sym)
+            if not callee_file or callee_file not in adj:
+                continue
+            for caller_sym in callers:
+                caller_file = self.qualified_symbol_to_file.get(caller_sym) or self.symbol_to_file.get(caller_sym)
+                if caller_file and caller_file in adj and caller_file != callee_file:
+                    adj[caller_file][callee_file] = adj[caller_file].get(callee_file, 0.0) + 1.5
+                    adj[callee_file][caller_file] = adj[callee_file].get(caller_file, 0.0) + 0.5
+
+        ranks = dict(personalization)
+        for _ in range(max(1, iterations)):
+            nxt = {n: (1.0 - damping) * personalization[n] for n in nodes}
+            dangling_mass = 0.0
+            for u in nodes:
+                out_edges = adj[u]
+                total_w = sum(out_edges.values())
+                if total_w <= 0.0:
+                    dangling_mass += ranks[u]
+                    continue
+                share = damping * ranks[u] / total_w
+                for v, w in out_edges.items():
+                    nxt[v] += share * w
+            if dangling_mass > 0.0:
+                dangling_share = damping * dangling_mass
+                for n in nodes:
+                    nxt[n] += dangling_share * personalization[n]
+            ranks = nxt
+
+        return dict(sorted(ranks.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def get_upstream_skeletons(
+        self,
+        target_paths_or_symbols: list[str],
+        *,
+        max_chars: int | None = None,
+        max_files: int | None = None,
+    ) -> dict[str, str]:
+        """Extract read-only type skeletons for upstream modules, ordered by Personalized PageRank."""
         report = self.analyze_impact(target_paths_or_symbols)
+        if not report.upstream_dependencies:
+            return {}
+        ranks = self.rank_files_personalized(target_paths_or_symbols)
+        ordered_deps = sorted(
+            report.upstream_dependencies,
+            key=lambda dep: (-ranks.get(dep, 0.0), dep),
+        )
         skeletons: dict[str, str] = {}
-        for dep in report.upstream_dependencies:
+        used_chars = 0
+        for dep in ordered_deps:
+            if max_files is not None and len(skeletons) >= max_files:
+                break
             code = self._read_snapshot_source(dep)
-            if code is not None:
-                skeletons[dep] = generate_skeleton(code, file_path=dep)
+            if code is None:
+                continue
+            skel = generate_skeleton(code, file_path=dep)
+            if max_chars is not None:
+                if max_chars <= 0:
+                    break
+                if used_chars + len(skel) > max_chars:
+                    if not skeletons:
+                        skeletons[dep] = skel[:max_chars]
+                        break
+                    continue
+            skeletons[dep] = skel
+            used_chars += len(skel)
         return skeletons
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -173,6 +174,102 @@ def evaluate_file_edit(
     return True, ""
 
 
+_TRAVERSAL_PATH_RE = re.compile(r"(?:^|[\s\"'=/\\;])\.{2}(?:[/\\]|$|[\s\"';])")
+_HOME_SECRET_RE = re.compile(
+    r"(?:~|/home/[^/\s]+|/Users/[^/\s]+)[/\\]\.(?:ssh|aws|git-credentials|netrc|npmrc|pypirc)",
+    re.IGNORECASE,
+)
+_NETWORK_OR_ENV_CMD_RE = re.compile(
+    r"\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|nc|ncat|ssh|scp|rsync|printenv)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_ENV_RE = re.compile(r"(?:^|[;&|]\s*)env(?:\s|$)")
+_DANGEROUS_GIT_CMD_RE = re.compile(
+    r"\bgit\b(?:\s+-C\s+\S+|\s+-[cC]\s+\S+)*\s+"
+    r"(?:push|remote|worktree|config|update-index|filter-branch)\b",
+    re.IGNORECASE,
+)
+_SHELL_MUTATION_OP_RE = re.compile(
+    r"(?:>>?|\b(?:tee|rm|del|erase|rmdir|mv|move|cp|copy|truncate|chmod|sqlite3)\b"
+    r"|\bsed\s+-i\b|\bgit\s+(?:checkout|restore|reset|rm)\b"
+    r"|write_text|write_bytes|os\.remove|os\.unlink|\.unlink\(|open\()",
+    re.IGNORECASE,
+)
+_SENSITIVE_COMMAND_PATHS: tuple[str, ...] = (
+    ".adk/workflow.db",
+    ".adk/state.db",
+    ".adk/active_run.json",
+    ".adk/exemptions.log",
+    ".adk/env.json",
+    ".adk/config.local.json",
+    ".git/hooks",
+    ".git/info/exclude",
+    "sitecustomize.py",
+    "usercustomize.py",
+)
+
+
+def evaluate_bash_command(
+    command: str,
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Evaluate whether a Bash/Shell command is safe under ADK workflow guardrails.
+
+    In worker mode (``ADK_WORKER_TOKEN`` set), blocks workspace escapes, sensitive
+    files, network/env exfiltration, dangerous git subcommands, and shell-level
+    tampering against locked acceptance tests.
+    In commander active-run mode, protects internal workflow state files from
+    destructive shell writes/deletions.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return True, ""
+
+    env_map = env if env is not None else dict(os.environ)
+    norm_cmd = cmd.replace("\\", "/")
+    worker_token = env_map.get("ADK_WORKER_TOKEN", "").strip()
+
+    if worker_token:
+        if _TRAVERSAL_PATH_RE.search(cmd) or re.search(r"\bcd\s+\.\.(?:[/\\\s;]|$)", cmd):
+            return False, f"Worker Bash 禁止路径穿越或离开隔离工作区 `{cwd.resolve()}`"
+        if _HOME_SECRET_RE.search(cmd):
+            return False, "Worker Bash 禁止访问宿主机敏感凭据目录"
+        for sensitive in _SENSITIVE_COMMAND_PATHS:
+            if sensitive in norm_cmd:
+                return False, f"Worker Bash 禁止访问或篡改受保护路径 `{sensitive}`"
+        if _DANGEROUS_GIT_CMD_RE.search(cmd):
+            return False, "Worker Bash 禁止执行远程推送、索引隐藏或仓库配置变更类 git 命令"
+        if _NETWORK_OR_ENV_CMD_RE.search(cmd) or _STANDALONE_ENV_RE.search(cmd):
+            return False, "Worker Bash 禁止网络外发或全量环境变量导出命令"
+
+        try:
+            locked_raw = json.loads(env_map.get("ADK_LOCKED_TESTS", "[]"))
+        except json.JSONDecodeError as exc:
+            return False, f"Worker 锁定测试环境变量 JSON 解析失败，安全拦截: {exc}"
+        if isinstance(locked_raw, list) and _SHELL_MUTATION_OP_RE.search(cmd):
+            for locked_test in locked_raw:
+                norm_locked = normalize_relative_path(str(locked_test), cwd)
+                if norm_locked and norm_locked in norm_cmd:
+                    return False, f"Worker Bash 禁止通过 Shell 修改或还原锁定验收测试 `{norm_locked}`"
+        return True, ""
+
+    marker = cwd / ".adk" / "active_run.json"
+    if marker.exists() and _SHELL_MUTATION_OP_RE.search(cmd):
+        for sensitive in (
+            ".adk/workflow.db",
+            ".adk/state.db",
+            ".adk/active_run.json",
+            ".adk/exemptions.log",
+            ".git/info/exclude",
+        ):
+            if sensitive in norm_cmd:
+                return False, f"受控研发流激活期间禁止通过 Shell 修改或删除 `{sensitive}`"
+
+    return True, ""
+
+
 def _block(reason: str) -> None:
     print(f"[ADK Workflow Guard 拦截] {reason}", file=sys.stderr)
     sys.exit(2)
@@ -197,12 +294,19 @@ def main() -> None:
         sys.exit(0)
 
     file_path = str(tool_input.get("file_path") or tool_input.get("path") or "").strip()
-    if not file_path:
+    if file_path:
+        allowed, reason = evaluate_file_edit(file_path, cwd=Path.cwd())
+        if not allowed:
+            _block(reason)
         sys.exit(0)
 
-    allowed, reason = evaluate_file_edit(file_path, cwd=Path.cwd())
-    if not allowed:
-        _block(reason)
+    command = str(tool_input.get("command") or tool_input.get("cmd") or "").strip()
+    if command:
+        allowed, reason = evaluate_bash_command(command, cwd=Path.cwd())
+        if not allowed:
+            _block(reason)
+        sys.exit(0)
+
     sys.exit(0)
 
 

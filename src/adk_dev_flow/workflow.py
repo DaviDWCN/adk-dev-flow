@@ -27,7 +27,7 @@ from adk_dev_flow.flow_log_adapters import make_adk_runner
 from adk_dev_flow.forge_client import BaseGitForge, GitLabClient, get_git_forge
 from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relative_path, strip_dot_slash
 from adk_dev_flow.models import AtomicTask, PreCriticReport, ReviewVerdict, SpecContract
-from adk_dev_flow.mutation import evaluate_test_against_mutants
+from adk_dev_flow.mutation import evaluate_test_against_mutants, parse_changed_lines_from_unified_diff
 from adk_dev_flow.providers import get_worker_provider
 from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore
 from adk_dev_flow.subproc import CommandResult, no_window_kwargs, run_subprocess_safe, run_subprocess_sync
@@ -1108,7 +1108,84 @@ def _load_okf_rules(
     return "\n\n项目工程规约 (OKF Rules):\n" + "\n\n".join(rules_text)
 
 
-def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
+_TRACEBACK_FILE_RE = re.compile(
+    r'File\s+"([^"]+?)",\s+line\s+(\d+)'
+    r"|([A-Za-z0-9_./\\:-]+\.py):(\d+):"
+)
+
+
+def extract_traceback_code_slices(
+    worktree: Path,
+    error_log: str,
+    *,
+    context_lines: int = 8,
+    max_slices: int = 4,
+    max_chars: int = 3000,
+) -> str:
+    """Extract localized source-code windows around worktree frames referenced in a traceback."""
+    if not error_log or not error_log.strip():
+        return ""
+    wt = worktree.resolve()
+    seen: set[tuple[str, int]] = set()
+    slices: list[str] = []
+    used_chars = 0
+
+    for match in _TRACEBACK_FILE_RE.finditer(error_log):
+        if len(slices) >= max_slices:
+            break
+        raw_path = (match.group(1) or match.group(3) or "").strip()
+        raw_line = match.group(2) or match.group(4) or ""
+        if not raw_path or not raw_line.isdigit():
+            continue
+        line_no = int(raw_line)
+        if line_no <= 0:
+            continue
+
+        rel_norm = normalize_relative_path(raw_path, wt)
+        if not rel_norm or _is_ephemeral_runtime_artifact(rel_norm):
+            continue
+        if "site-packages" in rel_norm:
+            continue
+        key = (rel_norm, line_no)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        target_file = wt / rel_norm
+        if not target_file.is_file():
+            continue
+        try:
+            file_lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not file_lines:
+            continue
+
+        lo = max(1, line_no - context_lines)
+        hi = min(len(file_lines), line_no + context_lines)
+        snippet_lines = [
+            f"{'>>>' if idx == line_no else '   '} {idx:4d}: {file_lines[idx - 1]}"
+            for idx in range(lo, hi + 1)
+        ]
+        block = f"#### `{rel_norm}:{line_no}`\n```python\n" + "\n".join(snippet_lines) + "\n```"
+        if used_chars + len(block) > max_chars and slices:
+            break
+        if used_chars + len(block) > max_chars:
+            block = block[:max_chars]
+        slices.append(block)
+        used_chars += len(block)
+
+    if not slices:
+        return ""
+    return "\n\n### 报错定位源码切片 (Traceback Localized Slices):\n" + "\n\n".join(slices)
+
+
+def _build_ast_context(
+    repo_or_worktree: Path,
+    allowed_paths: list[str],
+    *,
+    max_chars: int = 12000,
+) -> str:
     """Extract AST skeletons and caller signatures to ground worker agent in physical code reality."""
     try:
         from adk_dev_flow.ast_graph import CodeGraph
@@ -1116,7 +1193,11 @@ def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
         with CodeGraph(repo_or_worktree) as cg:
             cg.sync_working_tree()
             ctx = cg.get_test_generation_context(allowed_paths)
-            upstream_skeletons = cg.get_upstream_skeletons(allowed_paths)
+            upstream_skeletons = cg.get_upstream_skeletons(
+                allowed_paths,
+                max_chars=max(2000, max_chars // 2),
+                max_files=8,
+            )
         skeletons = ctx.get("target_skeletons") or {}
         callers = ctx.get("impacted_caller_skeletons") or {}
 
@@ -1124,21 +1205,64 @@ def _build_ast_context(repo_or_worktree: Path, allowed_paths: list[str]) -> str:
             return ""
 
         parts = ["\n\n### 代码结构与现有签名上下文 (AST Skeletons & Callers):"]
+        used_chars = len(parts[0])
         if skeletons:
             parts.append("以下是目标修改文件的现有类/函数签名骨架（请严格维持现有公共接口兼容性）：")
             for fpath, skel in skeletons.items():
-                parts.append(f"#### 文件: `{fpath}`\n```python\n{skel.strip()}\n```")
+                block = f"#### 文件: `{fpath}`\n```python\n{skel.strip()}\n```"
+                if used_chars + len(block) > max_chars and len(parts) > 2:
+                    break
+                parts.append(block)
+                used_chars += len(block)
         if upstream_skeletons:
             parts.append("以下是目标文件直接依赖的上游只读契约骨架（禁止修改白名单外文件，但请严格遵守其接口约定）：")
-            for fpath, skel in list(upstream_skeletons.items())[:6]:
-                parts.append(f"#### 上游只读依赖: `{fpath}`\n```python\n{skel.strip()}\n```")
+            for fpath, skel in list(upstream_skeletons.items())[:8]:
+                block = f"#### 上游只读依赖: `{fpath}`\n```python\n{skel.strip()}\n```"
+                if used_chars + len(block) > max_chars and len(parts) > 2:
+                    break
+                parts.append(block)
+                used_chars += len(block)
         if callers:
             parts.append("以下是调用这些目标符号的关键上游调用方签名（修改时切勿破坏其调用约定）：")
             for sym, sig in list(callers.items())[:12]:
-                parts.append(f"- `{sig}` (调用 `{sym}`)")
+                line = f"- `{sig}` (调用 `{sym}`)"
+                if used_chars + len(line) > max_chars:
+                    break
+                parts.append(line)
+                used_chars += len(line)
         return "\n\n".join(parts)
     except Exception:
         return ""
+
+
+def collect_impacted_regression_tests(spec: SpecContract, worktree: Path) -> list[str]:
+    """Select existing impacted regression test files from ``spec.impact_analysis``.
+
+    Excludes ``spec.acceptance_test_path`` and non-existent paths inside *worktree*.
+    """
+    impact = spec.impact_analysis if isinstance(spec.impact_analysis, dict) else None
+    if not impact:
+        return []
+    raw_candidates = impact.get("focused_test_paths")
+    if not raw_candidates and isinstance(impact.get("impact"), dict):
+        raw_candidates = impact["impact"].get("focused_test_paths")
+    if not isinstance(raw_candidates, list):
+        return []
+
+    locked_norm = strip_dot_slash(spec.acceptance_test_path)
+    wt = worktree.resolve()
+    selected: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        rel = normalize_relative_path(str(raw), wt)
+        if not rel or rel == locked_norm or not rel.endswith(".py"):
+            continue
+        if rel in seen:
+            continue
+        if (wt / rel).is_file():
+            seen.add(rel)
+            selected.append(rel)
+    return selected
 
 
 def audit_symbol_alignment(
@@ -1578,6 +1702,9 @@ def build_dev_workflow(
                 f"Spec 标题: {spec.title}\n任务清单:\n{tasks_md}\n\n"
                 f"历史失败日志参考:\n```\n{prev_err}\n```"
             )
+            tb_slices = extract_traceback_code_slices(worktree, prev_err)
+            if tb_slices:
+                prompt += tb_slices
             # Consume human_hint once so subsequent automatic retries focus on fresh errors.
             node_input["human_hint"] = ""
         elif attempt == 0:
@@ -1605,12 +1732,16 @@ def build_dev_workflow(
                 attempt=attempt,
                 last_error_log=f"[Worker] 🔨 正在执行第 {attempt}/{max_retries} 轮修复",
             )
+            raw_err_log = str(node_input.get("last_error_log", ""))
             prompt = (
                 f"第 {attempt}/{max_retries} 轮定向修复。上次验收校验失败，"
                 f"请仅修复白名单 `{spec.allowed_paths}` 内的业务代码使校验通过，"
                 f"严禁修改或删除验收测试 `{spec.acceptance_test_path}`。\n\n"
-                f"失败日志:\n```\n{str(node_input.get('last_error_log', ''))[-3000:]}\n```"
+                f"失败日志:\n```\n{raw_err_log[-3000:]}\n```"
             )
+            tb_slices = extract_traceback_code_slices(worktree, raw_err_log)
+            if tb_slices:
+                prompt += tb_slices
 
             # Repair hint: feed the previous round's worker output back so the
             # repair round is not blind (lesson: run 558a138f54eb — rounds were
@@ -1843,6 +1974,38 @@ def build_dev_workflow(
                 except OSError as exc:
                     failure_sections.append(f"[pytest cmd={' '.join(test_cmd)} spawn_error]\n{exc}")
 
+            # Mid-tier Test Impact Analysis (TIA): run focused impacted tests before full regression.
+            tia_flag = os.environ.get("ADK_IMPACT_REGRESSION", "1").strip().lower()
+            tia_enabled = tia_flag not in {"0", "false", "no", "off", "skip"}
+            if not failure_sections and not explicit_skip and tia_enabled:
+                impacted_tests = collect_impacted_regression_tests(spec, worktree)
+                if impacted_tests:
+                    tia_args = ["-q", *impacted_tests]
+                    tia_cmd = resolve_tool_command(
+                        "pytest",
+                        tia_args,
+                        worktree=worktree,
+                        repo_root=repo_root,
+                    )
+                    tia_cmd = _resolve_pytest_fallback(tia_cmd, tia_args)
+                    if tia_cmd is not None:
+                        try:
+                            tia_res = await run_subprocess_safe(
+                                tia_cmd,
+                                cwd=worktree,
+                                env=subproc_env,
+                                timeout_sec=get_verify_timeout_sec(),
+                            )
+                            if tia_res.returncode != 0:
+                                failure_sections.append(
+                                    f"[impact_regression cmd={' '.join(tia_cmd)} exit={tia_res.returncode}]\n"
+                                    f"{tia_res.stdout}\n{tia_res.stderr}"
+                                )
+                        except OSError as exc:
+                            failure_sections.append(
+                                f"[impact_regression cmd={' '.join(tia_cmd)} spawn_error]\n{exc}"
+                            )
+
             # Optional full regression / coverage gate matching CI.
             regression_override = os.environ.get("ADK_REGRESSION_CMD")
             if not failure_sections and regression_override:
@@ -1942,6 +2105,24 @@ def build_dev_workflow(
                 all_survived: list[str] = []
                 all_acceptable = True
                 for target_rel, target_code in target_sources:
+                    mut_target_lines: set[int] | None = None
+                    diff_base_mut = str(
+                        node_input.get("locked_test_commit_sha")
+                        or node_input.get("base_sha")
+                        or ""
+                    ).strip()
+                    if diff_base_mut:
+                        try:
+                            diff_res = await _git(
+                                ["diff", "-U0", diff_base_mut, "--", target_rel],
+                                worktree,
+                            )
+                            if diff_res.returncode == 0 and (diff_res.stdout or "").strip():
+                                mut_target_lines = parse_changed_lines_from_unified_diff(
+                                    diff_res.stdout
+                                )
+                        except Exception:
+                            mut_target_lines = None
                     m_report = await evaluate_test_against_mutants(
                         target_source=target_code,
                         test_source=test_src_code,
@@ -1949,6 +2130,7 @@ def build_dev_workflow(
                         min_kill_ratio=0.85,
                         max_mutants=30,
                         extra_pythonpaths=extra_py,
+                        target_lines=mut_target_lines,
                     )
                     total_mutants += m_report.total_mutants
                     total_killed += m_report.killed_count

@@ -7,7 +7,7 @@ import re
 import shutil
 import socket
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -405,7 +405,7 @@ class CodeBuddyLlm(BaseLlm):
         started = time.perf_counter()
 
         cmd.extend(["--port", "0"])
-        llm_env = os.environ.copy()
+        llm_env = sanitize_worker_env(os.environ)
         llm_env.pop("PORT", None)
         llm_env.pop("CODEBUDDY_PORT", None)
 
@@ -494,6 +494,76 @@ class CodeBuddyLlm(BaseLlm):
 
 
 _MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9_.:/@-]+$")
+
+_FORBIDDEN_WORKER_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITLAB_TOKEN",
+        "GL_TOKEN",
+        "CI_JOB_TOKEN",
+        "CI_REGISTRY_PASSWORD",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_PARAMETERS",
+        "NPM_TOKEN",
+        "PYPI_API_TOKEN",
+        "TWINE_PASSWORD",
+        "DOCKER_PASSWORD",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "ANTIGRAVITY_CSRF_TOKEN",
+    }
+)
+_SECRET_ENV_SUFFIXES: tuple[str, ...] = (
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_API_KEY",
+    "_PRIVATE_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
+_WORKER_ENV_EXEMPT_PREFIXES: tuple[str, ...] = ("CODEBUDDY_",)
+_WORKER_ENV_EXEMPT_NAMES: frozenset[str] = frozenset({"ADK_WORKER_TOKEN"})
+
+
+def sanitize_worker_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    extra_allow: Sequence[str] = (),
+) -> dict[str, str]:
+    """Return a copy of *base_env* stripped of Forge/CI/Cloud credentials.
+
+    Preserves ``ADK_WORKER_TOKEN``, ``CODEBUDDY_*`` CLI configuration/auth keys,
+    and any variable explicitly listed in ``ADK_WORKER_ENV_ALLOW`` or *extra_allow*.
+    """
+    src = os.environ if base_env is None else base_env
+    raw_allow = str(src.get("ADK_WORKER_ENV_ALLOW") or "")
+    allow_set = {
+        item.strip().upper()
+        for item in re.split(r"[,;\s]+", raw_allow)
+        if item.strip()
+    }
+    allow_set.update(str(k).strip().upper() for k in extra_allow if str(k).strip())
+
+    cleaned: dict[str, str] = {}
+    for key, val in src.items():
+        upper = key.upper()
+        if upper in allow_set or upper in _WORKER_ENV_EXEMPT_NAMES:
+            cleaned[key] = val
+            continue
+        if upper.startswith(_WORKER_ENV_EXEMPT_PREFIXES):
+            cleaned[key] = val
+            continue
+        if upper in _FORBIDDEN_WORKER_ENV_NAMES or upper.endswith(_SECRET_ENV_SUFFIXES):
+            continue
+        cleaned[key] = val
+
+    cleaned.pop("PORT", None)
+    cleaned.pop("CODEBUDDY_PORT", None)
+    return cleaned
 
 
 def _worker_timeout(default: int = 300) -> int:
@@ -588,14 +658,11 @@ async def run_codebuddy_worker(
     """Spawn an isolated, stateless Headless CodeBuddy worker inside a Git Worktree."""
     if timeout_sec is None:
         timeout_sec = _worker_timeout()
-    env = os.environ.copy()
+    env = sanitize_worker_env(os.environ)
     env["ADK_WORKER_TOKEN"] = run_id
     env["ADK_ALLOWED_PATHS"] = json.dumps(allowed_paths, ensure_ascii=False)
     env["ADK_LOCKED_TESTS"] = json.dumps(locked_tests, ensure_ascii=False)
     env["CODEBUDDY_IS_SANDBOX"] = "1"
-    # Prevent EADDRINUSE by unsetting inherited parent listening ports
-    env.pop("PORT", None)
-    env.pop("CODEBUDDY_PORT", None)
     # Prioritize worktree sources (incl. monorepo packages/*/src) in PYTHONPATH
     # so editable installs resolve worktree edits over main-repo stale sources.
     env = build_worktree_subproc_env(worktree, env)

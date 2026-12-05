@@ -264,7 +264,8 @@ uv run adk web src --port 8000
 | `ADK_ENABLE_CRITIC` | `0` | 兼容历史环境变量名；自 Step 8 去 AI 化后，`publish_mr_node` 仅执行确定性 AST/DFG 门禁，AI Critic 专职 Step 3 (`flow_pre_critic`) |
 | `ADK_CRITIC_FAIL_CLOSED` | `0` | `run_readonly_critic_review` 异常失败模式开关（Step 3 `flow_pre_critic` 始终 fail-closed 拦截无法解析或失败的响应） |
 | `ADK_STRICT_PRELOCK` | `1` | 严格 Pre-Lock 门禁开关（默认 `1`，要求经 `flow_analyze_impact -> flow_preflight_test -> flow_pre_critic` 推进至 `PRE_CRITIC_REVIEWED` 且测试 SHA-256 一致后才可 `flow_lock_spec`） |
-| `ADK_POST_GREEN_MUTATION` | `0` | 设为 `1` 时，`require_tdd_red=True` 的任务在验收测试变绿后于 `verify_python_node` 对改动 `.py` 执行确定性变异测试门禁 |
+| `ADK_POST_GREEN_MUTATION` | `0` | 设为 `1` 时，`require_tdd_red=True` 的任务在验收测试变绿后于 `verify_python_node` 对改动 `.py`（按 Diff 修改行窄化并并行评估）执行确定性变异测试门禁 |
+| `ADK_WORKER_ENV_ALLOW` | 空 | 逗号或空格分隔的环境变量名列表；工兵子进程默认剥离 Forge/CI/云密钥环境变量，在此列表中的变量可显式放行透传 |
 | `CODEBUDDY_BIN` | 自动探测 `PATH` | CodeBuddy CLI 可执行文件路径 |
 | `CODEBUDDY_BIN_ARGS` | `[]` | JSON 数组，插在 CLI 可执行文件之后的固定前导参数（如经 `node` 启动时的入口脚本） |
 | `CODEBUDDY_WORKER_EXTRA_ARGS` | `[]` | JSON 数组，追加到工兵 CLI 命令末尾的额外参数 |
@@ -275,6 +276,7 @@ uv run adk web src --port 8000
 | `ADK_TDD_RED_CMD` | 空 | 仅覆盖红灯预检（`flow_preflight_test`）的 pytest 命令，支持 `{test_path}` 占位符；优先于 `ADK_TEST_CMD` |
 | `ADK_LINT_CMD` | 自动探测 | 静态检查命令；支持 `{paths}` 占位符，替换为过滤后的 lint 目标（仅保留 `allowed_paths` 中实际存在的目录与 `.py`/`.pyi` 文件；含空格的路径自动加引号，为空时回退 `.`）；未配置时同样只对这些 `.py`/`.pyi` 文件与目录探测 worktree 与仓库根的 `.venv`、`uv run`、`PATH`。没有这些文件，或探测后仍没有 `ruff` 时跳过，不把「找不到二进制」记成验收失败；设为 `skip` 可跳过 |
 | `ADK_TEST_CMD` | 自动探测 | 验收测试命令模板（支持 `{test_path}` 占位符），探测顺序同上 |
+| `ADK_IMPACT_REGRESSION` | `1` | 影响面中层回归门禁开关；设为 `0`/`off`/`skip` 可跳过对 `focused_test_paths` 中已有受波及测试的自动回归 |
 | `ADK_REGRESSION_CMD` | 空 | 可选全量回归/覆盖率门禁；支持 `{test_path}` 与 `{impacted_tests}` 占位符——后者展开为 Pre-Lock 影响面推导的受影响测试集（剔除验收测试本体与不存在文件，`ADK_REGRESSION_MAX_FILES` 限上限，默认 20、`0` 不限），集合为空时安全跳过回归而非空参运行（issue #30） |
 | `ADK_REGRESSION_MAX_FILES` | `20` | `{impacted_tests}` 展开的受影响测试数上限（`0` 不限） |
 | `ADK_VERIFY_TIMEOUT` | `180` | lint、验收测试、回归命令的单次执行超时（秒） |

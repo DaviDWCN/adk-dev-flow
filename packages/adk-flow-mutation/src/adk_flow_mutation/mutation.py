@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -151,6 +153,36 @@ class StatementDeletionMutator:
         return targets
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_changed_lines_from_unified_diff(diff_text: str) -> set[int]:
+    """Parse 1-based modified/added line numbers in the new file from unified diff hunks."""
+    changed: set[int] = set()
+    for line in (diff_text or "").splitlines():
+        m = _HUNK_HEADER_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0:
+            continue
+        changed.update(range(start, start + count))
+    return changed
+
+
+def _node_matches_target_lines(node: ast.AST, target_lines: set[int] | None) -> bool:
+    if target_lines is None:
+        return True
+    if not target_lines:
+        return False
+    lineno = getattr(node, "lineno", None)
+    if lineno is None:
+        return False
+    end_lineno = getattr(node, "end_lineno", lineno) or lineno
+    return any(ln in target_lines for ln in range(lineno, max(lineno, end_lineno) + 1))
+
+
 class AstMutationEngine:
     """Synthesize high-coverage syntactic mutants using AST transformations."""
 
@@ -161,7 +193,15 @@ class AstMutationEngine:
         self.ret_mutator = ReturnReplacementMutator()
         self.stmt_mutator = StatementDeletionMutator()
 
-    def generate_mutants(self, source_code: str, max_mutants: int = 50) -> list[Mutant]:
+    def generate_mutants(
+        self,
+        source_code: str,
+        max_mutants: int = 50,
+        *,
+        target_lines: set[int] | None = None,
+    ) -> list[Mutant]:
+        if target_lines is not None and not target_lines:
+            return []
         try:
             base_tree = ast.parse(source_code)
         except SyntaxError:
@@ -175,6 +215,8 @@ class AstMutationEngine:
         for node, op_idx, new_op_cls in self.cmp_mutator.find_targets(base_tree):
             if len(mutants) >= max_mutants:
                 break
+            if not _node_matches_target_lines(node, target_lines):
+                continue
             tree_copy = copy.deepcopy(base_tree)
             # Find matching node by location
             target_node = self._find_matching_node(tree_copy, node)
@@ -202,6 +244,8 @@ class AstMutationEngine:
         for node, new_op_cls in self.bin_mutator.find_targets(base_tree):
             if len(mutants) >= max_mutants:
                 break
+            if not _node_matches_target_lines(node, target_lines):
+                continue
             tree_copy = copy.deepcopy(base_tree)
             target_node = self._find_matching_node(tree_copy, node)
             if target_node and isinstance(target_node, ast.BinOp):
@@ -228,6 +272,8 @@ class AstMutationEngine:
         for node in self.ret_mutator.find_targets(base_tree):
             if len(mutants) >= max_mutants:
                 break
+            if not _node_matches_target_lines(node, target_lines):
+                continue
             tree_copy = copy.deepcopy(base_tree)
             target_node = self._find_matching_node(tree_copy, node)
             if target_node and isinstance(target_node, ast.Return):
@@ -253,6 +299,8 @@ class AstMutationEngine:
         for node, new_val in self.const_mutator.find_targets(base_tree):
             if len(mutants) >= max_mutants:
                 break
+            if not _node_matches_target_lines(node, target_lines):
+                continue
             tree_copy = copy.deepcopy(base_tree)
             target_node = self._find_matching_node(tree_copy, node)
             if target_node and isinstance(target_node, ast.Constant):
@@ -278,6 +326,8 @@ class AstMutationEngine:
         for stmt in self.stmt_mutator.find_targets(base_tree):
             if len(mutants) >= max_mutants:
                 break
+            if not _node_matches_target_lines(stmt, target_lines):
+                continue
             tree_copy = copy.deepcopy(base_tree)
             target_node = self._find_matching_node(tree_copy, stmt)
             if target_node:
@@ -352,6 +402,40 @@ def _run_pytest_once(
     )
 
 
+def _stage_mutation_sandbox(
+    sandbox_dir: Path,
+    target_rel: Path,
+    target_source: str,
+    test_source: str,
+    base_env: dict[str, str],
+) -> tuple[Path, dict[str, str]]:
+    """Materialize an isolated target+test directory and its subprocess environment."""
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    test_file = sandbox_dir / "test_spec.py"
+    test_file.write_text(test_source, encoding="utf-8")
+
+    target_file = sandbox_dir / target_rel
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+
+    curr = target_file.parent
+    while curr != sandbox_dir:
+        init_f = curr / "__init__.py"
+        if not init_f.exists():
+            init_f.write_text("", encoding="utf-8")
+        curr = curr.parent
+
+    target_file.write_text(target_source, encoding="utf-8")
+    flat_target = sandbox_dir / target_file.name if target_file.name != "__init__.py" else target_file
+    if flat_target != target_file:
+        flat_target.write_text(target_source, encoding="utf-8")
+
+    env = dict(base_env)
+    sep = ";" if os.name == "nt" else ":"
+    existing_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{sandbox_dir}{sep}{existing_py}" if existing_py else str(sandbox_dir)
+    return test_file, env
+
+
 def evaluate_test_against_mutants_sync(
     target_source: str,
     test_source: str,
@@ -361,10 +445,16 @@ def evaluate_test_against_mutants_sync(
     max_mutants: int = 50,
     timeout_sec: float = 10.0,
     extra_pythonpaths: tuple[str, ...] | list[str] = (),
+    target_lines: set[int] | None = None,
+    max_workers: int | None = None,
 ) -> MutationReport:
-    """Run acceptance test against synthesized syntactic mutants synchronously."""
+    """Run acceptance test against synthesized syntactic mutants synchronously (with parallel workers)."""
     engine = AstMutationEngine()
-    mutants = engine.generate_mutants(target_source, max_mutants=max_mutants)
+    mutants = engine.generate_mutants(
+        target_source,
+        max_mutants=max_mutants,
+        target_lines=target_lines,
+    )
     if not mutants:
         return MutationReport(
             total_mutants=0,
@@ -380,46 +470,28 @@ def evaluate_test_against_mutants_sync(
     killed_details: list[str] = []
     survived_details: list[str] = []
 
+    target_rel = Path(target_module_name) if target_module_name.endswith(".py") else Path(f"{target_module_name}.py")
+    base_env = os.environ.copy()
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    sep = ";" if os.name == "nt" else ":"
+    extra_parts = [str(p) for p in extra_pythonpaths if p]
+    existing_py = base_env.get("PYTHONPATH", "")
+    if existing_py:
+        extra_parts.append(existing_py)
+    if extra_parts:
+        base_env["PYTHONPATH"] = sep.join(extra_parts)
+
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        test_file = tmp_dir / "test_spec.py"
-        test_file.write_text(test_source, encoding="utf-8")
-
-        if target_module_name.endswith(".py"):
-            target_rel = Path(target_module_name)
-        else:
-            target_rel = Path(f"{target_module_name}.py")
-
-        target_file = tmp_dir / target_rel
-        target_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Create __init__.py up to tmp_dir
-        curr = target_file.parent
-        while curr != tmp_dir:
-            init_f = curr / "__init__.py"
-            if not init_f.exists():
-                init_f.write_text("", encoding="utf-8")
-            curr = curr.parent
-
-        # Also support flat import (skip __init__.py to avoid shadowing root)
-        flat_target = tmp_dir / target_file.name if target_file.name != "__init__.py" else target_file
-
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        existing_py = env.get("PYTHONPATH", "")
-        sep = ";" if os.name == "nt" else ":"
-        path_parts = [str(tmp_dir), *(str(p) for p in extra_pythonpaths if p)]
-        if existing_py:
-            path_parts.append(existing_py)
-        env["PYTHONPATH"] = sep.join(path_parts)
+        base_dir = tmp_dir / "baseline"
+        base_test_file, base_run_env = _stage_mutation_sandbox(
+            base_dir, target_rel, target_source, test_source, base_env
+        )
 
         # Baseline sanity check: test must pass on unmutated target_source, otherwise
         # every mutant would fail for the same baseline reason (100% fake kill ratio).
-        target_file.write_text(target_source, encoding="utf-8")
-        if flat_target != target_file:
-            flat_target.write_text(target_source, encoding="utf-8")
         try:
-            base_res = _run_pytest_once(py_bin, test_file, tmp_dir, timeout_sec, env)
+            base_res = _run_pytest_once(py_bin, base_test_file, base_dir, timeout_sec, base_run_env)
         except Exception as exc:
             return MutationReport(
                 total_mutants=len(mutants),
@@ -443,21 +515,36 @@ def evaluate_test_against_mutants_sync(
                 killed_details=[],
             )
 
-        for m in mutants:
-            target_file.write_text(m.mutated_source, encoding="utf-8")
-            if flat_target != target_file:
-                flat_target.write_text(m.mutated_source, encoding="utf-8")
+        def _eval_mutant(idx: int, m: Mutant) -> tuple[int, bool, str]:
+            m_dir = tmp_dir / f"m_{idx}"
+            m_test_file, m_env = _stage_mutation_sandbox(
+                m_dir, target_rel, m.mutated_source, test_source, base_env
+            )
             try:
-                res = _run_pytest_once(py_bin, test_file, tmp_dir, timeout_sec, env)
+                res = _run_pytest_once(py_bin, m_test_file, m_dir, timeout_sec, m_env)
                 if res.returncode != 0:
-                    killed_details.append(f"[{m.mutant_id}] {m.description}")
-                else:
-                    survived_details.append(f"[{m.mutant_id}] {m.description}")
+                    return idx, True, f"[{m.mutant_id}] {m.description}"
+                return idx, False, f"[{m.mutant_id}] {m.description}"
             except subprocess.TimeoutExpired:
-                # Timed out mutant counts as killed (caused infinite loop or hang)
-                killed_details.append(f"[{m.mutant_id}] {m.description} (Timeout)")
+                return idx, True, f"[{m.mutant_id}] {m.description} (Timeout)"
             except Exception:
-                survived_details.append(f"[{m.mutant_id}] {m.description}")
+                return idx, False, f"[{m.mutant_id}] {m.description}"
+
+        default_workers = min(4, max(1, os.cpu_count() or 2))
+        worker_count = default_workers if max_workers is None else max(1, int(max_workers))
+        worker_count = min(worker_count, len(mutants))
+
+        if worker_count <= 1:
+            outcomes = [_eval_mutant(idx, m) for idx, m in enumerate(mutants)]
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                outcomes = list(pool.map(lambda pair: _eval_mutant(pair[0], pair[1]), enumerate(mutants)))
+
+        for _, killed, detail in sorted(outcomes, key=lambda item: item[0]):
+            if killed:
+                killed_details.append(detail)
+            else:
+                survived_details.append(detail)
 
     total = len(mutants)
     killed = len(killed_details)
@@ -485,6 +572,8 @@ async def evaluate_test_against_mutants(
     max_mutants: int = 50,
     timeout_sec: float = 10.0,
     extra_pythonpaths: tuple[str, ...] | list[str] = (),
+    target_lines: set[int] | None = None,
+    max_workers: int | None = None,
 ) -> MutationReport:
     """Run acceptance test against synthesized syntactic mutants to measure fault-killing effectiveness."""
     return await asyncio.to_thread(
@@ -496,4 +585,6 @@ async def evaluate_test_against_mutants(
         max_mutants=max_mutants,
         timeout_sec=timeout_sec,
         extra_pythonpaths=extra_pythonpaths,
+        target_lines=target_lines,
+        max_workers=max_workers,
     )

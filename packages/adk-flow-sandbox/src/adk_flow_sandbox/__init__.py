@@ -6,6 +6,7 @@ __version__ = "0.1.0"
 
 from .guard import (
     PROTECTED_PATHS,
+    evaluate_bash_command,
     evaluate_file_edit,
     is_path_under,
     is_protected_path,
@@ -34,6 +35,7 @@ __all__ = [
     "audit_worktree_changes",
     "compute_file_sha256",
     "compute_sha256_bytes",
+    "evaluate_bash_command",
     "evaluate_file_edit",
     "get_preferred_python_interpreter",
     "is_path_under",

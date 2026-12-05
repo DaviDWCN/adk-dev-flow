@@ -11,6 +11,7 @@ from adk_flow_mutation.mutation import (
     StatementDeletionMutator,
     evaluate_test_against_mutants,
     evaluate_test_against_mutants_sync,
+    parse_changed_lines_from_unified_diff,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "StatementDeletionMutator",
     "evaluate_test_against_mutants",
     "evaluate_test_against_mutants_sync",
+    "parse_changed_lines_from_unified_diff",
 ]
