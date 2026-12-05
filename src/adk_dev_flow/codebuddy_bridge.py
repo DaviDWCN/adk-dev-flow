@@ -266,6 +266,81 @@ def extract_cli_text(raw_stdout: str) -> str:
     return _extract_json_substring(raw)
 
 
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_cli_usage(raw_stdout: str) -> dict[str, Any]:
+    """Extract normalized token/cost usage telemetry from CodeBuddy CLI JSON output."""
+    raw = (raw_stdout or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+    target: dict[str, Any] | None = None
+    if isinstance(data, list):
+        for item in reversed(data):
+            if isinstance(item, dict) and (item.get("type") == "result" or "usage" in item):
+                target = item
+                break
+    elif isinstance(data, dict):
+        target = data
+
+    if not isinstance(target, dict):
+        return {}
+
+    usage_block = target.get("usage") if isinstance(target.get("usage"), dict) else {}
+    in_tok = _as_int(usage_block.get("input_tokens") if "input_tokens" in usage_block else usage_block.get("prompt_tokens"))
+    out_tok = _as_int(usage_block.get("output_tokens") if "output_tokens" in usage_block else usage_block.get("completion_tokens"))
+    cached = _as_int(
+        usage_block.get("cached_tokens")
+        if "cached_tokens" in usage_block
+        else usage_block.get("cache_read_input_tokens")
+    )
+    total_tok = _as_int(usage_block.get("total_tokens"))
+    if total_tok is None and (in_tok is not None or out_tok is not None):
+        total_tok = (in_tok or 0) + (out_tok or 0)
+
+    cost_usd = _as_float(
+        target.get("total_cost_usd")
+        if target.get("total_cost_usd") is not None
+        else target.get("cost_usd", usage_block.get("cost_usd"))
+    )
+    num_turns = _as_int(target.get("num_turns"))
+
+    out: dict[str, Any] = {}
+    if in_tok is not None:
+        out["input_tokens"] = in_tok
+    if out_tok is not None:
+        out["output_tokens"] = out_tok
+    if cached is not None:
+        out["cached_tokens"] = cached
+    if total_tok is not None:
+        out["total_tokens"] = total_tok
+    if cost_usd is not None:
+        out["cost_usd"] = round(cost_usd, 6)
+    if num_turns is not None:
+        out["num_turns"] = num_turns
+    return out
+
+
 def _parse_json_list_env(var_name: str, default: list[str]) -> list[str]:
     raw = os.environ.get(var_name)
     if raw is None or not raw.strip():
@@ -468,6 +543,7 @@ class CodeBuddyLlm(BaseLlm):
                         ensure_ascii=False,
                     )
 
+            usage = extract_cli_usage(res.stdout)
             response_artifact = flow_logging.write_artifact("critic-response.txt", res.stdout or "")
             flow_logging.emit(
                 "critic.call",
@@ -478,6 +554,7 @@ class CodeBuddyLlm(BaseLlm):
                 returncode=0,
                 response_artifact=response_artifact or None,
                 response_len=len(res.stdout or ""),
+                **usage,
             )
             yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
         except Exception as exc:
@@ -764,6 +841,7 @@ async def run_codebuddy_worker(
         )
 
     text = extract_cli_text(res.stdout)
+    usage = extract_cli_usage(res.stdout)
     try:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
@@ -772,6 +850,8 @@ async def run_codebuddy_worker(
             # repair hints see the actual list (verify still audits physically).
             if "changed_files" not in parsed and isinstance(parsed.get("files_changed"), list):
                 parsed["changed_files"] = parsed["files_changed"]
+            if usage and "usage" not in parsed:
+                parsed["usage"] = usage
             flow_logging.emit(
                 "worker.round",
                 outcome="ok",
@@ -782,6 +862,7 @@ async def run_codebuddy_worker(
                 parsed_keys=sorted(str(key) for key in parsed)[:20],
                 changed_files_count=len(parsed.get("changed_files") or []),
                 summary_len=len(str(parsed.get("summary") or "")),
+                **usage,
             )
             return parsed
         flow_logging.emit(
@@ -791,8 +872,12 @@ async def run_codebuddy_worker(
             duration_ms=duration_ms,
             stdout_artifact=stdout_artifact or None,
             stderr_artifact=stderr_artifact or None,
+            **usage,
         )
-        return {"changed_files": [], "summary": str(parsed)[:500]}
+        out_unparsed: dict[str, Any] = {"changed_files": [], "summary": str(parsed)[:500]}
+        if usage:
+            out_unparsed["usage"] = usage
+        return out_unparsed
     except json.JSONDecodeError:
         flow_logging.emit(
             "worker.round",
@@ -801,5 +886,9 @@ async def run_codebuddy_worker(
             duration_ms=duration_ms,
             stdout_artifact=stdout_artifact or None,
             stderr_artifact=stderr_artifact or None,
+            **usage,
         )
-        return {"changed_files": [], "summary": text[:500]}
+        out_text: dict[str, Any] = {"changed_files": [], "summary": text[:500]}
+        if usage:
+            out_text["usage"] = usage
+        return out_text

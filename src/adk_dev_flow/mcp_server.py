@@ -12,7 +12,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 from fastmcp import FastMCP
@@ -33,6 +33,50 @@ from adk_dev_flow.workflow import (
     run_pre_critic_review,
 )
 from adk_dev_flow.worktree_utils import compute_sha256_bytes, matches_test_code_sha256
+
+
+def find_overlapping_active_runs(
+    store: StateStore,
+    allowed_paths: Sequence[str],
+    *,
+    exclude_run_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Detect active runs whose ``allowed_paths`` overlap with *allowed_paths*."""
+    cleaned_targets = [str(p).strip() for p in allowed_paths if str(p).strip()]
+    if not cleaned_targets:
+        return []
+    conflicts: list[dict[str, Any]] = []
+    for active in store.get_active_runs():
+        other_id = active.get("run_id")
+        if not other_id or other_id == exclude_run_id:
+            continue
+        raw_spec = active.get("spec_json")
+        if not raw_spec:
+            continue
+        try:
+            spec_data = json.loads(raw_spec)
+        except Exception:
+            continue
+        other_paths = [str(p).strip() for p in (spec_data.get("allowed_paths") or []) if str(p).strip()]
+        overlapping = sorted(
+            {
+                f"{tp} <-> {op}"
+                for tp in cleaned_targets
+                for op in other_paths
+                if is_path_under(tp, op) or is_path_under(op, tp)
+            }
+        )
+        if overlapping:
+            conflicts.append(
+                {
+                    "run_id": other_id,
+                    "status": active.get("status"),
+                    "issue_iid": active.get("issue_iid"),
+                    "branch": active.get("branch"),
+                    "overlapping_paths": overlapping,
+                }
+            )
+    return conflicts
 
 
 def _cancel_task_and_wait(task: asyncio.Task[Any], timeout: float = 5.0) -> None:
@@ -949,6 +993,16 @@ class FlowService:
             res["mutation_report"] = mutation_dict
         if ast_impact:
             res["ast_impact"] = ast_impact
+        conflicts = find_overlapping_active_runs(
+            store, spec.allowed_paths, exclude_run_id=run_id
+        )
+        if conflicts:
+            res["path_conflicts"] = conflicts
+            conflict_ids = ", ".join(str(c["run_id"]) for c in conflicts)
+            res["conflict_warning"] = (
+                f"检测到并发活跃流水线 ({conflict_ids}) 与当前 Spec 的 allowed_paths 存在路径重叠，"
+                "并发派发可能导致合并冲突，建议串行或通过 base_branch 堆叠分支。"
+            )
         return self._attach_drift_warning(res)
 
     def flow_analyze_impact(
@@ -1187,15 +1241,33 @@ class FlowService:
                 "error": f"当前状态不可派发（需 SPEC_LOCKED，实际为 {run['status']}）"
             }
 
+        conflicts: list[dict[str, Any]] = []
+        if run.get("spec_json"):
+            try:
+                spec_obj = SpecContract.model_validate_json(run["spec_json"])
+                conflicts = find_overlapping_active_runs(
+                    store, spec_obj.allowed_paths, exclude_run_id=run_id
+                )
+            except Exception:
+                conflicts = []
+
         task = asyncio.create_task(
             execute_workflow_run(root, store, gl, run_id)
         )
         self._register_task(run_id, task)
-        return self._attach_drift_warning({
+        res_dispatch: dict[str, Any] = {
             "run_id": run_id,
             "status": "RUNNING",
             "message": "ADK 确定性流水线已在后台隔离 Worktree 启动，请调用 flow_status 查询进度。",
-        })
+        }
+        if conflicts:
+            res_dispatch["path_conflicts"] = conflicts
+            conflict_ids = ", ".join(str(c["run_id"]) for c in conflicts)
+            res_dispatch["conflict_warning"] = (
+                f"检测到并发活跃流水线 ({conflict_ids}) 与当前任务存在 allowed_paths 重叠，"
+                "请留意分支合并顺序。"
+            )
+        return self._attach_drift_warning(res_dispatch)
 
     async def flow_resume(self, run_id: str, instruction: str) -> dict[str, Any]:
         hint = instruction.strip()
@@ -1266,6 +1338,7 @@ class FlowService:
         if log_dir.is_dir():
             res["log_dir"] = str(log_dir)
             res["log_health"] = flow_logging.get_health()
+            res["usage_summary"] = flow_logging.summarize_run_usage(self.repo_root, run_id)
         if run["status"] == "ESCALATED":
             res["guidance"] = (
                 "流水线已熔断 (ESCALATED)。可通过 flow_resume 注入补充指令恢复，"
@@ -1519,8 +1592,9 @@ class FlowService:
     def flow_active_runs(self) -> dict[str, Any]:
         self._ensure_repo_root()
         runs = self.store.get_active_runs()
-        items = [
-            {
+        items = []
+        for r in runs:
+            item: dict[str, Any] = {
                 "run_id": r["run_id"],
                 "status": r["status"],
                 "issue_iid": r["issue_iid"],
@@ -1529,8 +1603,18 @@ class FlowService:
                 "attempt": r["attempt"],
                 "updated_at": r["updated_at"],
             }
-            for r in runs
-        ]
+            if r.get("spec_json"):
+                try:
+                    spec_data = json.loads(r["spec_json"])
+                    paths = [str(p) for p in (spec_data.get("allowed_paths") or [])]
+                    overlaps = find_overlapping_active_runs(
+                        self.store, paths, exclude_run_id=r["run_id"]
+                    )
+                    if overlaps:
+                        item["path_conflicts"] = overlaps
+                except Exception:
+                    pass
+            items.append(item)
         res: dict[str, Any] = {"active_runs": items, "count": len(items)}
         return self._attach_drift_warning(res)
 

@@ -151,6 +151,9 @@ class EngineeringRuleMeta(OkfBase):
     tags: list[str] | None = None
     match: dict[str, list[str]] | None = None
     source_run_id: str | None = None
+    source_runs: list[str] | None = None
+    error_sig: str | None = None
+    hit_count: int | None = None
     timestamp: str | None = None
 
 

@@ -775,3 +775,51 @@ _LEVEL_ORDER = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL":
 
 def _level_number(name: str) -> int:
     return _LEVEL_ORDER.get(str(name).strip().upper(), 0)
+
+
+def summarize_run_usage(repo_root: str | Path, run_id: str) -> dict[str, Any]:
+    """Aggregate LLM token & cost metrics from a run's events.jsonl (fail-open)."""
+    summary: dict[str, Any] = {
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "total_duration_ms": 0.0,
+    }
+    try:
+        base = Path(repo_root)
+        events_path = base / ".adk" / "logs" / "runs" / run_id / "events.jsonl"
+        if not events_path.is_file():
+            alt_path = base / "runs" / run_id / "events.jsonl"
+            if alt_path.is_file():
+                events_path = alt_path
+            else:
+                return summary
+        with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("event") not in ("worker.round", "critic.call"):
+                    continue
+                data = rec.get("data")
+                if not isinstance(data, dict):
+                    continue
+                summary["calls"] += 1
+                summary["input_tokens"] += int(data.get("input_tokens") or 0)
+                summary["output_tokens"] += int(data.get("output_tokens") or 0)
+                summary["cached_tokens"] += int(data.get("cached_tokens") or 0)
+                summary["total_tokens"] += int(data.get("total_tokens") or 0)
+                summary["cost_usd"] += float(data.get("cost_usd") or 0.0)
+                summary["total_duration_ms"] += float(data.get("duration_ms") or 0.0)
+        summary["cost_usd"] = round(summary["cost_usd"], 6)
+        summary["total_duration_ms"] = round(summary["total_duration_ms"], 2)
+    except Exception:
+        pass
+    return summary

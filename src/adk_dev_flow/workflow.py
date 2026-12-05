@@ -914,21 +914,40 @@ def distill_knowledge_from_run(
     verdict: ReviewVerdict,
     attempt: int = 0,
     last_error_log: str = "",
+    *,
+    error_sig: str = "",
+    fix_diff_stat: str = "",
+    hit_count: int = 1,
+    source_runs: list[str] | None = None,
+    merged_paths: list[str] | None = None,
 ) -> str | None:
     """Distill learned engineering invariants/rules from a completed run into an OKF EngineeringRule."""
     if attempt <= 0 and verdict.approved:
         return None
 
+    from adk_dev_flow.worktree_utils import compute_error_signature
+
+    resolved_sig = (error_sig or "").strip()
+    if not resolved_sig and last_error_log.strip():
+        resolved_sig = compute_error_signature(last_error_log)
+
+    runs_list = list(dict.fromkeys([*(source_runs or []), run_id]))
+    paths_list = list(dict.fromkeys(merged_paths if merged_paths is not None else spec.allowed_paths))
+
     title = f"Learned Rule: {spec.title}"
-    meta = {
+    meta: dict[str, Any] = {
         "type": "EngineeringRule",
         "title": title,
         "status": "active",
         "source_run_id": run_id,
-        "paths": spec.allowed_paths,
+        "source_runs": runs_list,
+        "hit_count": max(1, int(hit_count)),
+        "paths": paths_list,
         "tags": ["learned", "auto-distilled"],
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if resolved_sig:
+        meta["error_sig"] = resolved_sig
     header = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
 
     body = [
@@ -940,6 +959,9 @@ def distill_knowledge_from_run(
         "## Resolution & Key Gotchas",
         f"- **Verdict Summary**: {verdict.summary}",
     ]
+
+    if fix_diff_stat.strip():
+        body.append(f"- **Fix Diff Summary**:\n```text\n{fix_diff_stat.strip()[:1200]}\n```")
 
     if last_error_log.strip():
         err_snippet = extract_failure_fingerprint(last_error_log)
@@ -953,6 +975,35 @@ def distill_knowledge_from_run(
     return f"---\n{header}\n---\n\n" + "\n".join(body) + "\n"
 
 
+def _find_matching_learned_rule(
+    rules_dir: Path,
+    error_sig: str,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Locate an active learned_*.md rule sharing *error_sig* for in-place deduplication."""
+    if not error_sig or not rules_dir.is_dir():
+        return None
+    for candidate in sorted(rules_dir.glob("learned_*.md")):
+        try:
+            raw = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fm_match = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", raw, re.DOTALL)
+        if not fm_match:
+            continue
+        try:
+            meta = yaml.safe_load(fm_match.group(1))
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        status = str(meta.get("status", "active")).strip().lower()
+        if status in ("deprecated", "disabled", "inactive"):
+            continue
+        if str(meta.get("error_sig") or "").strip() == error_sig:
+            return candidate, meta
+    return None
+
+
 async def save_distilled_knowledge(
     spec: SpecContract,
     worktree: Path,
@@ -960,20 +1011,58 @@ async def save_distilled_knowledge(
     verdict: ReviewVerdict,
     attempt: int,
     last_error_log: str = "",
+    *,
+    error_sig: str = "",
+    fix_diff_stat: str = "",
 ) -> Path | None:
-    content = distill_knowledge_from_run(
-        spec=spec,
-        run_id=run_id,
-        verdict=verdict,
-        attempt=attempt,
-        last_error_log=last_error_log,
-    )
-    if not content:
+    if attempt <= 0 and verdict.approved:
         return None
+
+    from adk_dev_flow.worktree_utils import compute_error_signature
+
+    resolved_sig = (error_sig or "").strip()
+    if not resolved_sig and last_error_log.strip():
+        resolved_sig = compute_error_signature(last_error_log)
 
     rules_dir = worktree / ".adk" / "knowledge" / "rules"
     rules_dir.mkdir(parents=True, exist_ok=True)
-    rule_file = rules_dir / f"learned_{run_id[:8]}.md"
+
+    existing = _find_matching_learned_rule(rules_dir, resolved_sig)
+    if existing is not None:
+        rule_file, old_meta = existing
+        old_hits = int(old_meta.get("hit_count") or 1)
+        old_runs = list(old_meta.get("source_runs") or [])
+        if old_meta.get("source_run_id") and old_meta["source_run_id"] not in old_runs:
+            old_runs.insert(0, str(old_meta["source_run_id"]))
+        old_paths = [str(p) for p in (old_meta.get("paths") or [])]
+        merged_paths = list(dict.fromkeys([*old_paths, *spec.allowed_paths]))
+        content = distill_knowledge_from_run(
+            spec=spec,
+            run_id=run_id,
+            verdict=verdict,
+            attempt=attempt,
+            last_error_log=last_error_log,
+            error_sig=resolved_sig,
+            fix_diff_stat=fix_diff_stat,
+            hit_count=old_hits + 1,
+            source_runs=old_runs,
+            merged_paths=merged_paths,
+        )
+    else:
+        rule_file = rules_dir / f"learned_{run_id[:8]}.md"
+        content = distill_knowledge_from_run(
+            spec=spec,
+            run_id=run_id,
+            verdict=verdict,
+            attempt=attempt,
+            last_error_log=last_error_log,
+            error_sig=resolved_sig,
+            fix_diff_stat=fix_diff_stat,
+        )
+
+    if not content:
+        return None
+
     rule_file.write_text(content, encoding="utf-8")
 
     rel_path = f".adk/knowledge/rules/{rule_file.name}"
@@ -1018,8 +1107,11 @@ def _load_okf_rules(
     repo_root: Path,
     allowed_paths: list[str] | None = None,
     tags: list[str] | None = None,
+    *,
+    max_learned_rules: int = 5,
 ) -> str:
-    rules_text: list[str] = []
+    core_rules: list[str] = []
+    learned_rules: list[tuple[int, str, str]] = []
     seen: set[str] = set()
     norm_allowed = (
         [p.strip().replace("\\", "/").strip("/") for p in allowed_paths]
@@ -1099,10 +1191,22 @@ def _load_okf_rules(
                                 continue
 
                     title = meta.get("title") or rule_file.stem
-                    rules_text.append(f"### {title}\n{body}")
+                    entry = f"### {title}\n{body}"
+                    is_learned = rule_file.name.startswith("learned_") or (
+                        "auto-distilled" in (meta.get("tags") or [])
+                    )
+                    if is_learned:
+                        hits = int(meta.get("hit_count") or 1)
+                        ts = str(meta.get("timestamp") or "")
+                        learned_rules.append((hits, ts, entry))
+                    else:
+                        core_rules.append(entry)
                 except Exception:
                     pass
 
+    learned_rules.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected_learned = [item[2] for item in learned_rules[: max(0, max_learned_rules)]]
+    rules_text = core_rules + selected_learned
     if not rules_text:
         return ""
     return "\n\n项目工程规约 (OKF Rules):\n" + "\n\n".join(rules_text)
@@ -2527,14 +2631,22 @@ def build_dev_workflow(
         # Pull the actual resolved error from attempt_logs rather than the overwritten '[Verification] ✅' banner.
         try:
             resolved_err = ""
+            resolved_sig = ""
             for log_entry in store.list_attempt_logs(run_id, limit=10):
                 if (log_entry.get("combined_err") or "").strip():
                     resolved_err = str(log_entry["combined_err"])
+                    resolved_sig = str(log_entry.get("err_sig") or "").strip()
                     break
             if not resolved_err:
                 raw_last = str(run.get("last_error_log") or "")
                 if not raw_last.startswith("[Verification] ✅"):
                     resolved_err = raw_last
+                    resolved_sig = str(run.get("last_error_sig") or "").strip()
+            fix_diff_stat = ""
+            if worktree.exists() and diff_base:
+                stat_res = await _git(["diff", "--stat", f"{diff_base}..HEAD"], worktree)
+                if stat_res.returncode == 0:
+                    fix_diff_stat = (stat_res.stdout or "").strip()
             await save_distilled_knowledge(
                 spec=spec,
                 worktree=worktree,
@@ -2542,6 +2654,8 @@ def build_dev_workflow(
                 verdict=verdict,
                 attempt=attempt,
                 last_error_log=resolved_err,
+                error_sig=resolved_sig,
+                fix_diff_stat=fix_diff_stat,
             )
         except Exception:
             pass
