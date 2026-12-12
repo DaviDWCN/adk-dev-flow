@@ -256,11 +256,13 @@ else:
         self.assertTrue(ls_remote_1, f"Approved branch {row1['branch']} must exist on bare origin")
 
         # Distilled rule must capture the REAL round-0 failure, not '[Verification] ✅'
-        learned1 = wt1 / ".adk" / "knowledge" / "rules" / f"learned_{run1[:8]}.md"
-        self.assertTrue(learned1.is_file(), "Approved repair run must distill OKF rule")
+        learned1 = wt1 / ".adk" / "knowledge" / "proposals" / f"learned_{run1[:8]}.md"
+        self.assertTrue(learned1.is_file(), "Approved repair run must propose an OKF rule")
         learned_txt = learned1.read_text(encoding="utf-8")
         self.assertIn("assert 1 == 42", learned_txt)
+        self.assertIn("proposed", learned_txt)
         self.assertNotIn("[Verification]", learned_txt)
+        self.assertFalse((wt1 / ".adk" / "knowledge" / "rules" / learned1.name).exists())
         # .adk/cache/cpg_cache.db created by _build_ast_context must NOT be committed to branch
         self.assertEqual(_git(wt1, "ls-files", ".adk/cache"), "")
 
@@ -303,8 +305,9 @@ else:
         self.assertEqual(ls_remote_2, "", "Vetoed run branch must NEVER be pushed to bare origin")
 
         wt2 = Path(row2["worktree_path"]).resolve()
-        learned2 = wt2 / ".adk" / "knowledge" / "rules" / f"learned_{run2[:8]}.md"
+        learned2 = wt2 / ".adk" / "knowledge" / "proposals" / f"learned_{run2[:8]}.md"
         self.assertFalse(learned2.exists(), "Rejected/vetoed run must NOT distill a learned rule")
+        self.assertFalse((wt2 / ".adk" / "knowledge" / "rules" / learned2.name).exists())
 
     async def test_codebuddy_llm_strips_port_and_uses_port_0(self) -> None:
         """CodeBuddyLlm must strip parent PORT/CODEBUDDY_PORT and pass --port 0."""

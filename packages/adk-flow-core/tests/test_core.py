@@ -287,3 +287,43 @@ def test_plain_update_run_not_logged(tmp_path: Path, caplog) -> None:
     with caplog.at_level(logging.INFO, logger="adk_flow.core.state_store"):
         store.update_run("log4", branch="adk/x")
     assert caplog.records == []
+
+
+def test_apply_is_the_status_write_and_forge_pending_is_retryable(tmp_repo: Path) -> None:
+    from adk_flow_core.state_store import ACTIVE_STATUSES, IN_FLIGHT_STATUSES, StatusCommand
+
+    store = StateStore(tmp_repo)
+    store.create_run("forge-1")
+    assert store.apply(
+        StatusCommand(
+            run_id="forge-1",
+            expected_statuses=("SPEC_DRAFTING",),
+            new_status="SPEC_LOCKED",
+        )
+    )
+    store.update_run("forge-1", status="REVIEWING")
+    assert store.apply(
+        StatusCommand(
+            run_id="forge-1",
+            expected_statuses=("REVIEWING",),
+            new_status="FORGE_PENDING",
+            fields={"head_sha": "abc123", "last_error_log": "push pending"},
+        )
+    )
+    run = store.get_run("forge-1")
+    assert run is not None
+    assert run["status"] == "FORGE_PENDING"
+    assert run["head_sha"] == "abc123"
+    assert "FORGE_PENDING" in ACTIVE_STATUSES
+    assert "FORGE_PENDING" not in IN_FLIGHT_STATUSES
+    assert store.active_marker.is_file()
+    assert store.recover_orphaned_runs() == []
+    assert store.get_run("forge-1")["status"] == "FORGE_PENDING"
+    with pytest.raises(ValueError):
+        store.apply(
+            StatusCommand(
+                run_id="forge-1",
+                expected_statuses=("FORGE_PENDING",),
+                new_status="RUNNING",
+            )
+        )

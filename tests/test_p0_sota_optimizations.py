@@ -37,7 +37,8 @@ class TestP0EnvSanitizationAndBashGuard(unittest.IsolatedAsyncioTestCase):
             "CUSTOM_API_KEY": "custom_secret_key",
             "CODEBUDDY_API_KEY": "cb_cli_key_keep",
             "ADK_WORKER_TOKEN": "run-xyz",
-            "ADK_WORKER_ENV_ALLOW": "CUSTOM_API_KEY",
+            "ADK_WORKER_ENV_ALLOW": "CUSTOM_API_KEY,ADK_FLOW_ENFORCE",
+            "ADK_FLOW_ENFORCE": "off",
         }
         sanitized = codebuddy_bridge.sanitize_worker_env(raw_env)
         self.assertEqual(sanitized.get("PATH"), "/usr/bin")
@@ -50,6 +51,7 @@ class TestP0EnvSanitizationAndBashGuard(unittest.IsolatedAsyncioTestCase):
             "GITLAB_TOKEN",
             "CI_JOB_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
+            "ADK_FLOW_ENFORCE",
         ):
             self.assertNotIn(forbidden, sanitized)
 

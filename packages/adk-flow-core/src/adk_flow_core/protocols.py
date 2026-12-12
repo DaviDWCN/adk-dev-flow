@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol, Sequence, runtime_checkable
 
-from .state_store import RunStatus
+from .state_store import RunStatus, StatusCommand
 
 
 @runtime_checkable
@@ -53,6 +53,10 @@ class StateStoreProtocol(Protocol):
         **fields: Any,
     ) -> bool:
         """Atomic CAS transition. Returns True if the transition succeeded."""
+        ...
+
+    def apply(self, command: StatusCommand) -> bool:
+        """Single status-write entry. Pipeline steps persist commands only through this."""
         ...
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:

@@ -222,13 +222,13 @@ else:
         self.assertIn("Use deterministic Redis Lua script.", stored.design_doc or "")
 
     async def test_publish_mr_is_deterministic_without_calling_ai_critic(self) -> None:
-        """publish_mr_node uses locked_test_commit_sha..HEAD for deterministic AST gate and never invokes AI Critic."""
+        """publish_mr_node still diffs from locked_test_commit_sha, and a rejecting Diff Critic blocks delivery."""
         run_id = "critic-base-01"
         self.store.create_run(run_id, issue_iid=12)
         spec = SpecContract(
             issue_iid=12,
             title="Deterministic Step 8",
-            summary="Step 8 must rely on AST/DFG gate since locked_test_commit_sha without calling AI Critic",
+            summary="Step 8 diffs from the locked test commit and records a Diff Critic verdict",
             allowed_paths=["src/mypkg/"],
             acceptance_test_path="tests/test_solve.py",
             acceptance_test_code="def test_solve():\n    assert True\n",
@@ -265,5 +265,6 @@ else:
         ):
             res = await publish_node(prep_out)
 
-        self.assertFalse(called)
-        self.assertEqual(res["status"], "MR_READY")
+        self.assertTrue(called)
+        self.assertEqual(res["status"], "ESCALATED")
+        self.assertFalse(res["review"]["approved"])

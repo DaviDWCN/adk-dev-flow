@@ -640,6 +640,10 @@ def sanitize_worker_env(
 
     cleaned.pop("PORT", None)
     cleaned.pop("CODEBUDDY_PORT", None)
+    # The worker must not be able to disable the commit gate, even via ADK_WORKER_ENV_ALLOW.
+    for key in list(cleaned):
+        if key.upper() == "ADK_FLOW_ENFORCE":
+            cleaned.pop(key, None)
     return cleaned
 
 

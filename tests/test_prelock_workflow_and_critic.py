@@ -232,10 +232,10 @@ else:
         self.assertIsNotNone(payload["pre_critic_report"])
 
     async def test_step8_publish_mr_is_100pct_deterministic_and_ignores_llm_critic(self) -> None:
-        """Step 8 publish_mr_node must be purely deterministic (AST+DFG+symbol) and NEVER invoke AI Critic."""
+        """Diff Critic runs at Step 8 and may block. AST findings still cannot be overruled."""
         self.assertFalse(
             lifecycle_highlight_critic("REVIEWING"),
-            "Step 8 REVIEWING is deterministic AST gatekeeper; AI Critic highlight belongs to Step 3 PRE_CRITIC_REVIEWED only",
+            "Dashboard Critic highlight stays on Step 3; Step 8 review is a delivery gate, not a station rename",
         )
         self.assertTrue(lifecycle_highlight_critic("PRE_CRITIC_REVIEWED"))
 
@@ -244,7 +244,7 @@ else:
         spec = SpecContract(
             issue_iid=15,
             title="Deterministic Step 8",
-            summary="No AI Critic uncertainty in Step 8",
+            summary="Diff Critic can block delivery; AST remains the hard veto",
             allowed_paths=["src/mypkg/"],
             acceptance_test_path="tests/test_solve.py",
             acceptance_test_code="def test_solve():\n    assert True\n",
@@ -280,8 +280,9 @@ else:
         ):
             res = await publish_node(prep_out)
 
-        self.assertFalse(called, "Step 8 publish_mr_node must NOT call AI Critic")
-        self.assertEqual(res["status"], "MR_READY")
+        self.assertTrue(called, "Step 8 publish_mr_node must call the read-only Diff Critic")
+        self.assertEqual(res["status"], "ESCALATED")
+        self.assertFalse(res["review"]["approved"])
         self.assertEqual(lifecycle_step("PRE_CRITIC_REVIEWED"), 3)
 
     async def test_post_green_mutation_gate_catches_cheating_worker_when_tdd_red_true(self) -> None:

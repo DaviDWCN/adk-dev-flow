@@ -7,6 +7,7 @@ This module exists so existing imports continue to work.
 from adk_flow_core.state_store import (
     RunStatus,
     StateStore,
+    StatusCommand,
     is_valid_transition,
     LIFECYCLE_STEP,
     PRE_LOCK_STATUSES,
@@ -21,6 +22,7 @@ from adk_flow_core.state_store import (
 __all__ = [
     "RunStatus",
     "StateStore",
+    "StatusCommand",
     "is_valid_transition",
     "LIFECYCLE_STEP",
     "PRE_LOCK_STATUSES",

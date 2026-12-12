@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .protocols import SpecContractProtocol, StateStoreProtocol
-from .state_store import RunStatus
+from .state_store import RunStatus, StatusCommand
 
 
 def ensure_run(
@@ -46,11 +46,14 @@ def safe_transition(
     """
     if isinstance(expected, str):
         expected = [expected]
-    return store.transition_run(
-        run_id,
-        expected_statuses=expected,
-        new_status=new_status,
-        **fields,
+    return store.apply(
+        StatusCommand(
+            run_id=run_id,
+            expected_statuses=tuple(expected),
+            new_status=new_status,
+            enforce_matrix=True,
+            fields=fields,
+        )
     )
 
 

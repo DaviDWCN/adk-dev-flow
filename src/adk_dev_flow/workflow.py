@@ -29,7 +29,7 @@ from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relat
 from adk_dev_flow.models import AtomicTask, PreCriticReport, ReviewVerdict, SpecContract
 from adk_dev_flow.mutation import evaluate_test_against_mutants, parse_changed_lines_from_unified_diff
 from adk_dev_flow.providers import get_worker_provider
-from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore
+from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore, StatusCommand
 from adk_dev_flow.subproc import CommandResult, no_window_kwargs, run_subprocess_safe, run_subprocess_sync
 from adk_dev_flow.worktree_utils import (
     _is_ephemeral_runtime_artifact,
@@ -45,6 +45,8 @@ from adk_dev_flow.worktree_utils import (
     sync_worktree_dependencies,
     sync_worktree_dependencies_sync,
 )
+
+logger = logging.getLogger("adk_dev_flow.workflow")
 
 # Module-level alias so tests (and external callers) can patch
 # ``workflow.pipeline.audit_worktree`` at class level.
@@ -938,7 +940,7 @@ def distill_knowledge_from_run(
     meta: dict[str, Any] = {
         "type": "EngineeringRule",
         "title": title,
-        "status": "active",
+        "status": "proposed",
         "source_run_id": run_id,
         "source_runs": runs_list,
         "hit_count": max(1, int(hit_count)),
@@ -1024,10 +1026,10 @@ async def save_distilled_knowledge(
     if not resolved_sig and last_error_log.strip():
         resolved_sig = compute_error_signature(last_error_log)
 
-    rules_dir = worktree / ".adk" / "knowledge" / "rules"
-    rules_dir.mkdir(parents=True, exist_ok=True)
+    proposals_dir = worktree / ".adk" / "knowledge" / "proposals"
+    proposals_dir.mkdir(parents=True, exist_ok=True)
 
-    existing = _find_matching_learned_rule(rules_dir, resolved_sig)
+    existing = _find_matching_learned_rule(proposals_dir, resolved_sig)
     if existing is not None:
         rule_file, old_meta = existing
         old_hits = int(old_meta.get("hit_count") or 1)
@@ -1049,7 +1051,7 @@ async def save_distilled_knowledge(
             merged_paths=merged_paths,
         )
     else:
-        rule_file = rules_dir / f"learned_{run_id[:8]}.md"
+        rule_file = proposals_dir / f"learned_{run_id[:8]}.md"
         content = distill_knowledge_from_run(
             spec=spec,
             run_id=run_id,
@@ -1065,10 +1067,10 @@ async def save_distilled_knowledge(
 
     rule_file.write_text(content, encoding="utf-8")
 
-    rel_path = f".adk/knowledge/rules/{rule_file.name}"
+    rel_path = f".adk/knowledge/proposals/{rule_file.name}"
     await _git(["add", "-f", "--", rel_path], worktree)
     await _git(
-        ["commit", "-m", f"docs(knowledge): distill learned OKF rule from run {run_id[:8]}"],
+        ["commit", "-m", f"docs(knowledge): propose learned rule from run {run_id[:8]} (not auto-injected)"],
         worktree,
     )
     return rule_file
@@ -1151,7 +1153,7 @@ def _load_okf_rules(
 
                     # Skip deprecated/disabled rules
                     status = str(meta.get("status", "active")).lower()
-                    if status in ("deprecated", "disabled", "inactive"):
+                    if status in ("deprecated", "disabled", "inactive", "proposed"):
                         continue
 
                     # Apply selective routing when filtering criteria are passed
@@ -1496,6 +1498,7 @@ _ESCALATE_FROM: tuple[str, ...] = (
     "VERIFYING",
     "REPAIRING",
     "REVIEWING",
+    "FORGE_PENDING",
     "ESCALATED",
 )
 
@@ -1512,12 +1515,14 @@ def _escalate_run(store: StateStore, run_id: str, **fields: Any) -> bool:
 
     A run already ABORTED or MR_READY stays there. The error text is still stored.
     """
-    ok = store.transition_run(
-        run_id,
-        expected_statuses=_ESCALATE_FROM,
-        new_status="ESCALATED",
-        enforce_matrix=True,
-        **fields,
+    ok = store.apply(
+        StatusCommand(
+            run_id=run_id,
+            expected_statuses=_ESCALATE_FROM,
+            new_status="ESCALATED",
+            enforce_matrix=True,
+            fields=fields,
+        )
     )
     if not ok:
         _remember_without_status(store, run_id, fields)
@@ -1541,12 +1546,14 @@ def _transition_or_update(
     current = store.get_run(run_id)
     cur_status = current.get("status") if current else None
     if cur_status in expected_statuses:
-        ok = store.transition_run(
-            run_id,
-            expected_statuses=expected_statuses,
-            new_status=new_status,  # type: ignore[arg-type]
-            enforce_matrix=True,
-            **fields,
+        ok = store.apply(
+            StatusCommand(
+                run_id=run_id,
+                expected_statuses=tuple(expected_statuses),
+                new_status=new_status,  # type: ignore[arg-type]
+                enforce_matrix=True,
+                fields=fields,
+            )
         )
         if not ok:
             _remember_without_status(store, run_id, fields)
@@ -1554,15 +1561,220 @@ def _transition_or_update(
     if cur_status is None or cur_status in CLOSED_STATUSES:
         _remember_without_status(store, run_id, fields)
         return
-    ok = store.transition_run(
-        run_id,
-        expected_statuses=(cur_status,),
-        new_status=new_status,  # type: ignore[arg-type]
-        enforce_matrix=False,
-        **fields,
+    ok = store.apply(
+        StatusCommand(
+            run_id=run_id,
+            expected_statuses=(cur_status,),
+            new_status=new_status,  # type: ignore[arg-type]
+            enforce_matrix=False,
+            fields=fields,
+        )
     )
     if not ok:
         _remember_without_status(store, run_id, fields)
+
+
+def _delivery_critic_enabled() -> bool:
+    """Step 8 Diff Critic is on unless ADK_ENABLE_CRITIC is explicitly disabled."""
+    flag = os.environ.get("ADK_ENABLE_CRITIC", "1").strip().lower()
+    return flag not in {"0", "off", "false", "no"}
+
+
+def _verdict_from_delivery(
+    critic_or_injected: dict[str, Any] | None,
+    ast_findings: list[dict[str, Any]],
+    blocking_issues: list[str],
+) -> ReviewVerdict:
+    """AST hard-vetoes win. A Critic may add blocks, never clear one."""
+    if critic_or_injected is not None:
+        guarded = enforce_deterministic_verdict_guard(dict(critic_or_injected), ast_findings)
+        if blocking_issues and guarded.get("approved", True):
+            guarded["approved"] = False
+            extra = [item for item in blocking_issues if item not in (guarded.get("blocking_issues") or [])]
+            guarded["blocking_issues"] = extra + list(guarded.get("blocking_issues") or [])
+            guarded["summary"] = (
+                f"[AST 语义门禁一票否决] {'; '.join(blocking_issues[:3])}；{guarded.get('summary') or ''}"
+            ).strip()
+        return ReviewVerdict.model_validate(guarded)
+    if blocking_issues:
+        return ReviewVerdict(
+            approved=False,
+            confidence=1.0,
+            summary=f"[AST 语义门禁一票否决] {'; '.join(blocking_issues[:3])}",
+            blocking_issues=blocking_issues,
+        )
+    return ReviewVerdict(
+        approved=True,
+        confidence=1.0,
+        summary="物理跑测全绿，AST 静态语义契约与工作区防篡改审计通过",
+        blocking_issues=[],
+    )
+
+
+async def flush_forge_outbox(
+    *,
+    store: StateStore,
+    forge: BaseGitForge,
+    run_id: str,
+    worktree: Path,
+    branch: str,
+    spec: SpecContract,
+    verdict: ReviewVerdict,
+    attempt: int,
+    head_sha: str | None,
+    verification: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Push and open/update the PR/MR. Failures stay FORGE_PENDING and are retryable.
+
+    Idempotency key is ``run_id`` plus the already-recorded ``head_sha``: a second
+    call does not rewrite the local audit commit, and ``create_or_update_mr``
+    updates the existing review instead of opening another one.
+    """
+    run = store.get_run(run_id) or {}
+    if run.get("status") == "MR_READY" and run.get("head_sha") == head_sha and run.get("mr_url"):
+        return {
+            "run_id": run_id,
+            "status": "MR_READY",
+            "head_sha": head_sha,
+            "mr_iid": run.get("mr_iid"),
+            "mr_url": run.get("mr_url"),
+            "review": verdict.model_dump(),
+        }
+
+    mr_iid = run.get("mr_iid")
+    mr_url = run.get("mr_url") or ""
+
+    if not forge.enabled:
+        _transition_or_update(
+            store,
+            run_id,
+            expected_statuses=("FORGE_PENDING", "REVIEWING", "VERIFYING"),
+            new_status="MR_READY",
+            head_sha=head_sha,
+            mr_iid=mr_iid,
+            mr_url=mr_url or None,
+            review_json=verdict.model_dump_json(),
+            last_error_log="[MR] 本地交付完成（Forge 未启用，未推送远端）。",
+        )
+        return {
+            "run_id": run_id,
+            "status": "MR_READY",
+            "head_sha": head_sha,
+            "mr_iid": mr_iid,
+            "mr_url": mr_url,
+            "review": verdict.model_dump(),
+        }
+
+    push_res = await _git(["push", "-u", "origin", branch], worktree)
+    if push_res.returncode != 0:
+        err_msg = f"git push 失败，保持 FORGE_PENDING 可重试: {push_res.stderr.strip()}"
+        _transition_or_update(
+            store,
+            run_id,
+            expected_statuses=("FORGE_PENDING",),
+            new_status="FORGE_PENDING",
+            head_sha=head_sha,
+            last_error_log=err_msg,
+        )
+        return {"run_id": run_id, "status": "FORGE_PENDING", "head_sha": head_sha, "error": err_msg}
+
+    desc = _format_mr_description(spec, verdict, verification=verification)
+    try:
+        mr = await asyncio.to_thread(
+            forge.create_or_update_mr,
+            source_branch=branch,
+            target_branch=spec.target_branch,
+            title=spec.title,
+            description=desc,
+            draft=False,
+        )
+    except Exception as mr_exc:
+        tip_short = head_sha[:12] if head_sha else "HEAD"
+        err_msg = f"远端分支 {branch} 已推送 (tip={tip_short})，但创建 PR/MR 失败，保持 FORGE_PENDING 可重试: {mr_exc}"
+        _transition_or_update(
+            store,
+            run_id,
+            expected_statuses=("FORGE_PENDING",),
+            new_status="FORGE_PENDING",
+            head_sha=head_sha,
+            last_error_log=err_msg,
+        )
+        return {"run_id": run_id, "status": "FORGE_PENDING", "head_sha": head_sha, "error": err_msg}
+
+    mr_iid, mr_url = mr["iid"], mr["web_url"]
+    try:
+        await asyncio.to_thread(forge.post_mr_note, mr_iid, _format_critic_note(run_id, verdict, attempt))
+    except Exception as note_exc:
+        logger.warning("MR note failed for %s: %s", run_id, note_exc)
+
+    if spec.issue_iid is not None:
+        try:
+            mr_link = f"[{spec.title}]({mr_url})" if mr_url else spec.title
+            issue_delivery_note = (
+                f"🎉 **ADK Dev Flow 成果已交付！**\n\n"
+                f"- **关联 MR**: {mr_link}\n"
+                f"- **验收测试**: 全部通过 (100% GREEN)\n"
+                f"- **AST 语义门禁**: 审查通过\n"
+                f"- **状态**: `MR_READY`\n"
+            )
+            await asyncio.to_thread(forge.post_issue_comment, spec.issue_iid, issue_delivery_note)
+        except Exception as issue_exc:
+            logger.warning("issue comment failed for %s: %s", run_id, issue_exc)
+
+    _transition_or_update(
+        store,
+        run_id,
+        expected_statuses=("FORGE_PENDING",),
+        new_status="MR_READY",
+        head_sha=head_sha,
+        mr_iid=mr_iid,
+        mr_url=mr_url,
+        review_json=verdict.model_dump_json(),
+        last_error_log=f"[MR] 验收与静态门禁全部通过！已交付 {forge.platform_name.upper()} PR/MR: {mr_url or branch}",
+    )
+    return {
+        "run_id": run_id,
+        "status": "MR_READY",
+        "head_sha": head_sha,
+        "mr_iid": mr_iid,
+        "mr_url": mr_url,
+        "review": verdict.model_dump(),
+    }
+
+
+async def retry_forge_delivery(
+    repo_root: Path,
+    store: StateStore,
+    forge: BaseGitForge,
+    run_id: str,
+) -> dict[str, Any]:
+    """Re-run only the forge outbox for a FORGE_PENDING run. Does not restart the worker."""
+    del repo_root
+    run = store.get_run(run_id)
+    if not run:
+        return {"error": f"未知 run_id: {run_id}"}
+    if run.get("status") != "FORGE_PENDING":
+        return {"error": f"仅 FORGE_PENDING 可重试远端交付（当前 {run.get('status')}）"}
+    if not run.get("spec_json") or not run.get("worktree_path") or not run.get("branch"):
+        return {"error": "FORGE_PENDING run 缺少 spec、worktree 或 branch，无法重试推送"}
+    spec = SpecContract.model_validate_json(run["spec_json"])
+    if run.get("review_json"):
+        verdict = ReviewVerdict.model_validate_json(run["review_json"])
+    else:
+        verdict = ReviewVerdict(approved=True, confidence=1.0, summary="retry forge delivery", blocking_issues=[])
+    if not verdict.approved:
+        return {"error": "审查结论未通过，拒绝把 FORGE_PENDING 推到远端"}
+    return await flush_forge_outbox(
+        store=store,
+        forge=forge,
+        run_id=run_id,
+        worktree=Path(run["worktree_path"]),
+        branch=str(run["branch"]),
+        spec=spec,
+        verdict=verdict,
+        attempt=int(run.get("attempt") or 0),
+        head_sha=run.get("head_sha"),
+    )
 
 
 def build_dev_workflow(
@@ -2436,7 +2648,7 @@ def build_dev_workflow(
             run_id,
             expected_statuses=("VERIFYING", "REVIEWING"),
             new_status="REVIEWING",
-            last_error_log="[Critic] 🧐 正在以只读权限执行 Git Diff 与 AST 静态契约审查",
+            last_error_log="[Gate] 正在执行 AST/DFG 硬门禁，并请求只读 Diff Critic（Critic 不能推翻 AST 否决）",
         )
 
         # 2. 提取变更并执行确定性 AST 静态语义审计
@@ -2535,24 +2747,19 @@ def build_dev_workflow(
             or (isinstance(node_input, dict) and "approved" in node_input)
             else None
         )
-        if raw_dict:
-            guarded_dict = enforce_deterministic_verdict_guard(raw_dict, ast_findings)
-            verdict = ReviewVerdict.model_validate(guarded_dict)
-        elif blocking_issues:
-            veto_reason = f"[AST 语义门禁一票否决] {'; '.join(blocking_issues[:3])}"
-            verdict = ReviewVerdict(
-                approved=False,
-                confidence=1.0,
-                summary=veto_reason,
-                blocking_issues=blocking_issues,
+        if raw_dict is not None:
+            critic_dict: dict[str, Any] | None = raw_dict
+        elif _delivery_critic_enabled():
+            critic_dict = await run_readonly_critic_review(
+                spec=spec,
+                worktree=worktree,
+                base_sha=diff_base,
+                ast_findings=ast_findings,
+                run_id=run_id,
             )
         else:
-            verdict = ReviewVerdict(
-                approved=True,
-                confidence=1.0,
-                summary="物理跑测全绿，AST 静态语义契约与工作区防篡改审计通过",
-                blocking_issues=[],
-            )
+            critic_dict = None
+        verdict = _verdict_from_delivery(critic_dict, ast_findings, blocking_issues)
 
         mr_url = ""
         mr_iid = None
@@ -2560,8 +2767,8 @@ def build_dev_workflow(
         # 5. 保存并提交规约契约与 OKF 审计记录到工作区
         try:
             await save_and_commit_spec_in_worktree(spec, worktree=worktree, run_id=run_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("spec commit skipped for %s: %s", run_id, exc)
 
         audit_file_rel = f".adk/audit/review_{run_id}.md"
         audit_file = worktree / ".adk" / "audit" / f"review_{run_id}.md"
@@ -2602,10 +2809,9 @@ def build_dev_workflow(
                 _escalate_run(store, run_id, last_error_log=err_msg)
                 return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
 
-        # Formal Safety Invariant: Status MUST NOT become MR_READY unless verdict.approved is strictly True!
-        # Check approval BEFORE distilling knowledge or pushing to remote so rejected branches never hit origin.
+        # Rejected reviews never push and never enter the forge outbox.
         if not verdict.approved:
-            veto_reason = f"[AST 语义门禁否决] {verdict.summary}"
+            veto_reason = f"[交付门禁否决] {verdict.summary}"
             if verdict.blocking_issues:
                 veto_reason += f" | 阻断问题: {'; '.join(verdict.blocking_issues[:3])}"
             _transition_or_update(
@@ -2627,8 +2833,6 @@ def build_dev_workflow(
                 "error": veto_reason,
             }
 
-        # Distill and commit learned engineering knowledge only for approved runs with repair iterations.
-        # Pull the actual resolved error from attempt_logs rather than the overwritten '[Verification] ✅' banner.
         try:
             resolved_err = ""
             resolved_sig = ""
@@ -2657,94 +2861,35 @@ def build_dev_workflow(
                 error_sig=resolved_sig,
                 fix_diff_stat=fix_diff_stat,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("learned-rule proposal skipped for %s: %s", run_id, exc)
 
-        # Record branch tip before pushing so partial-success (push ok, MR API failed) preserves head_sha.
         head_sha: str | None = None
         head_res = await _git(["rev-parse", "HEAD"], worktree)
         if head_res.returncode == 0:
             head_sha = head_res.stdout.strip() or None
 
-        if gl.enabled:
-            push_res = await _git(["push", "-u", "origin", branch], worktree)
-            if push_res.returncode != 0:
-                err_msg = f"git push 失败: {push_res.stderr.strip()}"
-                _escalate_run(store, run_id, last_error_log=err_msg)
-                return {"run_id": run_id, "status": "ESCALATED", "error": err_msg}
-
-            desc = _format_mr_description(
-                spec,
-                verdict,
-                verification=verification_state.get("record"),
-            )
-            try:
-                mr = await asyncio.to_thread(
-                    gl.create_or_update_mr,
-                    source_branch=branch,
-                    target_branch=spec.target_branch,
-                    title=spec.title,
-                    description=desc,
-                    draft=False,
-                )
-            except Exception as mr_exc:
-                tip_short = head_sha[:12] if head_sha else "HEAD"
-                err_msg = f"远端分支 {branch} 已推送 (tip={tip_short})，但创建 PR/MR 失败: {mr_exc}"
-                _escalate_run(
-                    store,
-                    run_id,
-                    head_sha=head_sha,
-                    last_error_log=err_msg,
-                )
-                return {
-                    "run_id": run_id,
-                    "status": "ESCALATED",
-                    "head_sha": head_sha,
-                    "error": err_msg,
-                }
-            mr_iid, mr_url = mr["iid"], mr["web_url"]
-
-            try:
-                await asyncio.to_thread(
-                    gl.post_mr_note,
-                    mr_iid,
-                    _format_critic_note(run_id, verdict, attempt),
-                )
-            except Exception:
-                # MR note failure should not invalidate an already-published MR.
-                pass
-
         _transition_or_update(
             store,
             run_id,
             expected_statuses=("REVIEWING", "VERIFYING"),
-            new_status="MR_READY",
+            new_status="FORGE_PENDING",
             head_sha=head_sha,
-            mr_iid=mr_iid,
-            mr_url=mr_url,
             review_json=verdict.model_dump_json(),
-            last_error_log=f"[MR] 🚀 验收与静态门禁全部通过！已交付 {gl.platform_name.upper()} PR/MR: {mr_url or branch}",
+            last_error_log="[Forge] 本地审计已提交，等待幂等推送 PR/MR。",
         )
-        if spec.issue_iid is not None and gl.enabled:
-            try:
-                mr_link = f"[{spec.title}]({mr_url})" if mr_url else spec.title
-                issue_delivery_note = (
-                    f"🎉 **ADK Dev Flow 成果已交付！**\n\n"
-                    f"- **关联 MR**: {mr_link}\n"
-                    f"- **验收测试**: 全部通过 (100% GREEN)\n"
-                    f"- **AST 语义门禁**: 审查通过\n"
-                    f"- **状态**: `MR_READY`\n"
-                )
-                await asyncio.to_thread(gl.post_issue_comment, spec.issue_iid, issue_delivery_note)
-            except Exception:
-                pass
-        return {
-            "run_id": run_id,
-            "status": "MR_READY",
-            "mr_iid": mr_iid,
-            "mr_url": mr_url,
-            "review": verdict.model_dump(),
-        }
+        return await flush_forge_outbox(
+            store=store,
+            forge=gl,
+            run_id=run_id,
+            worktree=worktree,
+            branch=branch,
+            spec=spec,
+            verdict=verdict,
+            attempt=attempt,
+            head_sha=head_sha,
+            verification=verification_state.get("record"),
+        )
 
     async def escalate_node(node_input: dict[str, Any]) -> dict[str, Any]:
         reason = node_input.get("escalation_reason", "验证失败")
