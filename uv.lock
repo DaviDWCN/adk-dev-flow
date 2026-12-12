@@ -19,6 +19,7 @@ members = [
     "adk-flow-okf",
     "adk-flow-orchestrator",
     "adk-flow-sandbox",
+    "adk-flow-workflow",
 ]
 
 [[package]]
@@ -33,6 +34,7 @@ dependencies = [
     { name = "adk-flow-okf" },
     { name = "adk-flow-orchestrator" },
     { name = "adk-flow-sandbox" },
+    { name = "adk-flow-workflow" },
     { name = "fastmcp" },
     { name = "google-adk" },
     { name = "pydantic" },
@@ -58,6 +60,7 @@ requires-dist = [
     { name = "adk-flow-okf", editable = "packages/adk-flow-okf" },
     { name = "adk-flow-orchestrator", editable = "packages/adk-flow-orchestrator" },
     { name = "adk-flow-sandbox", editable = "packages/adk-flow-sandbox" },
+    { name = "adk-flow-workflow", editable = "packages/adk-flow-workflow" },
     { name = "fastmcp", specifier = ">=2.0.0" },
     { name = "google-adk", specifier = ">=2.0.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100.0" },
@@ -219,6 +222,46 @@ dev = [
 
 [package.metadata]
 requires-dist = [{ name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" }]
+provides-extras = ["dev"]
+
+[[package]]
+name = "adk-flow-workflow"
+version = "0.1.0"
+source = { editable = "packages/adk-flow-workflow" }
+dependencies = [
+    { name = "adk-flow-core" },
+    { name = "adk-flow-forge" },
+    { name = "adk-flow-graph" },
+    { name = "adk-flow-mutation" },
+    { name = "adk-flow-okf" },
+    { name = "adk-flow-orchestrator" },
+    { name = "adk-flow-sandbox" },
+    { name = "google-adk" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "adk-flow-core", editable = "packages/adk-flow-core" },
+    { name = "adk-flow-forge", editable = "packages/adk-flow-forge" },
+    { name = "adk-flow-graph", editable = "packages/adk-flow-graph" },
+    { name = "adk-flow-mutation", editable = "packages/adk-flow-mutation" },
+    { name = "adk-flow-okf", editable = "packages/adk-flow-okf" },
+    { name = "adk-flow-orchestrator", editable = "packages/adk-flow-orchestrator" },
+    { name = "adk-flow-sandbox", editable = "packages/adk-flow-sandbox" },
+    { name = "google-adk", specifier = ">=2.0.0" },
+    { name = "pydantic", specifier = ">=2.7.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
+    { name = "pyyaml", specifier = ">=6.0.0" },
+]
 provides-extras = ["dev"]
 
 [[package]]
