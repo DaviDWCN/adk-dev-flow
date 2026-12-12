@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "adk-flow-workflow"
+version = "0.1.0"
+description = "Google ADK workflows for the deterministic Python development pipeline."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "adk-flow-core",
+    "adk-flow-graph",
+    "adk-flow-sandbox",
+    "adk-flow-forge",
+    "adk-flow-orchestrator",
+    "adk-flow-mutation",
+    "adk-flow-okf",
+    "google-adk>=2.0.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/adk_flow_workflow"]
+
+[tool.uv.sources]
+adk-flow-core = { workspace = true }
+adk-flow-graph = { workspace = true }
+adk-flow-sandbox = { workspace = true }
+adk-flow-forge = { workspace = true }
+adk-flow-orchestrator = { workspace = true }
+adk-flow-mutation = { workspace = true }
+adk-flow-okf = { workspace = true }
