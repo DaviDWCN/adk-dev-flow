@@ -1463,6 +1463,9 @@ async def run_tdd_red_preflight(
         env_override=os.environ.get("ADK_TDD_RED_CMD") or os.environ.get("ADK_TEST_CMD"),
         placeholder_vars={"test_path": spec.acceptance_test_path},
     )
+    red_cmd = _resolve_pytest_fallback(
+        red_cmd, ["-q", spec.acceptance_test_path]
+    )
     if red_cmd is None:
         raise RuntimeError(
             f"TDD 红灯预检失败：未能解析 pytest 执行命令（未找到 venv 或全局 pytest）。\n"
@@ -2558,11 +2561,17 @@ def build_dev_workflow(
 
         # Fixed off-by-one: MAX_REPAIR_ATTEMPTS=3 allows initial(0) + repair rounds 1, 2, 3.
         max_retries = get_max_repair_attempts()
+        gate_labels: list[str] = []
+        for section in failure_sections:
+            head = section.split("]", 1)[0]
+            if head.startswith("["):
+                gate_labels.append(head[1:].split()[0])
+        gate_suffix = (" " + " ".join(dict.fromkeys(gate_labels))) if gate_labels else ""
         if next_attempt > max_retries or repeated_same_error:
             node_input["escalation_reason"] = (
-                "连续两轮出现相同的报错指纹，触发防死循环熔断"
+                f"连续两轮出现相同的报错指纹，触发防死循环熔断{gate_suffix}"
                 if repeated_same_error
-                else f"已达最大自动修复轮次上限 ({max_retries})"
+                else f"已达最大自动修复轮次上限 ({max_retries}){gate_suffix}"
             )
             _transition_or_update(
                 store,
@@ -2893,13 +2902,21 @@ def build_dev_workflow(
 
     async def escalate_node(node_input: dict[str, Any]) -> dict[str, Any]:
         reason = node_input.get("escalation_reason", "验证失败")
-        err_log = str(node_input.get("last_error_log", ""))[-1000:]
+        err_log = str(node_input.get("last_error_log", ""))
+        tags: list[str] = []
+        for line in err_log.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                tags.append(stripped[:240])
+        tag_head = "\n".join(dict.fromkeys(tags[:6]))
+        tail = err_log[-1000:]
+        preserved = f"{tag_head}\n{tail}" if tag_head and tag_head not in tail else tail
         _transition_or_update(
             store,
             run_id,
-            expected_statuses=("VERIFYING", "REVIEWING", "RUNNING", "REPAIRING", "SPEC_LOCKED", "ESCALATED"),
+            expected_statuses=("VERIFYING", "REVIEWING", "RUNNING", "REPAIRING", "SPEC_LOCKED", "FORGE_PENDING", "ESCALATED"),
             new_status="ESCALATED",
-            last_error_log=f"[Alert] 🚨 流水线熔断: {reason}\n{err_log}",
+            last_error_log=f"[Alert] 🚨 流水线熔断: {reason}\n{preserved}",
         )
         return {
             "run_id": run_id,
@@ -2931,7 +2948,7 @@ async def execute_workflow_run(
     gl: BaseGitForge,
     run_id: str,
     human_hint: str | None = None,
-) -> None:
+) -> dict[str, Any]:
     run = store.get_run(run_id)
     if not run or not run.get("spec_json"):
         raise ValueError(f"run_id={run_id} 未找到或尚未锁定 Spec")
@@ -2969,6 +2986,13 @@ async def execute_workflow_run(
                 "run.crash", level=logging.ERROR, exc_info=exc, repr=repr(exc)[:500]
             )
             _escalate_run(store, run_id, last_error_log=f"Workflow 异常: {exc!r}")
+    final = store.get_run(run_id) or {}
+    return {
+        "run_id": run_id,
+        "status": final.get("status"),
+        "mr_url": final.get("mr_url"),
+        "head_sha": final.get("head_sha"),
+    }
 
 
 def build_prelock_workflow(

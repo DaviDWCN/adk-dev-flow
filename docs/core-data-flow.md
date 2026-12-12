@@ -51,14 +51,15 @@ flowchart TD
     Verify -->|"失败且未超限 -> REPAIRING"| DB
     Verify -->|"retry (attempt+1, last_error_log, err_sig)"| Worker
     Verify -->|"零改动 / 同指纹连错 / 超限 -> ESCALATED"| Escalate["escalate_node"]
-    Verify -->|"passed -> REVIEWING"| Publish["publish_mr_node (Step 8 纯确定性门禁)"]
+    Verify -->|"passed -> REVIEWING"| Publish["publish_mr_node (Step 8 AST + 只读 Diff Critic)"]
 
     Publish -->|"自动 git commit 工作区改动"| AST["audit_ast_diff + DFG 污点 + symbol_alignment"]
-    AST --> HardVeto{"enforce_deterministic_verdict_guard<br/>verdict.approved ?"}
+    AST --> HardVeto{"AST 一票否决；Critic 只能加否决"}
     HardVeto -->|"写入本地 .adk/audit/review_<run_id>.md"| AuditMD[".adk/audit/review_<run_id>.md"]
     HardVeto -->|"False -> ESCALATED (不推远端/不蒸馏)"| DB
-    HardVeto -->|"True -> 可选蒸馏(attempt>0) + push + MR/PR"| Forge["GitLab / GitHub Forge & head_sha -> MR_READY"]
-    Forge -->|"attempt>0 时写入"| Rules
+    HardVeto -->|"True -> proposals + head_sha"| Outbox["FORGE_PENDING"]
+    Outbox -->|"幂等 push + MR/PR"| Forge["GitLab / GitHub Forge -> MR_READY"]
+    Outbox -->|"attempt>0 时写入 proposed"| Proposals[".adk/knowledge/proposals/"]
     DB -->|"轮询 / SSE / Tool"| Dash["dashboard.py (/api/status, /api/events, flow_dashboard)"]
 ```
 
@@ -74,7 +75,8 @@ flowchart TD
 | `.adk/specs/issue-{iid}.md` / `task-{id6}.md` | `prepare_worktree_node` 与 `publish_mr_node`（`save_and_commit_spec_in_worktree`）；`flow_adopt_finalize`（`AdoptedSpec`） | `flow_lock_spec_from_file`, `okf.py` | OKF `DevSpec` 或 `AdoptedSpec` 规约归档，提交在目标分支中。 |
 | `.adk/audit/review_{run_id}.md` | `publish_mr_node` | `okf.py` | OKF `ReviewVerdict` 审查结论及 `provenance` (`base_sha`, `locked_test_commit_sha`, `attempt`)。 |
 | `.adk/cache/cpg_cache.db` | `CodeGraph`（默认路径：`{repo_or_worktree}/.adk/cache/cpg_cache.db`） | `CodeGraph.sync_git` | 按 Git Blob OID 缓存的 `FileCpg` 压缩索引（详见 `docs/cpg-cas-architecture.md`）。 |
-| `.adk/knowledge/rules/*.md` | 人工维护基线规则；`publish_mr_node`（仅 `approved=True` 且 `attempt>0` 时写入 `learned_{run_id[:8]}.md`） | `execute_worker_node` (`_load_okf_rules`) | OKF `EngineeringRule`，按 `status`、`paths`、`tags` 路由注入工兵上下文。 |
+| `.adk/knowledge/rules/*.md` | 人工维护或从 proposals 晋升后的 `status: active` 规则 | `execute_worker_node` (`_load_okf_rules`) | OKF `EngineeringRule`。`status: proposed` 不注入工兵。 |
+| `.adk/knowledge/proposals/learned_*.md` | `publish_mr_node`（仅 `approved=True` 且 `attempt>0`） | 人工晋升 | 自动蒸馏提案，`status: proposed`，不自动进入 rules。 |
 
 ---
 
@@ -141,10 +143,10 @@ flowchart TD
 
 1. 先用 `git status --porcelain -uall` + `strip_dot_slash` + `_is_ephemeral_runtime_artifact` 过滤 `.adk/cache/` 等临时产物，再对真实变更文件逐项 `git add -A --` 并提交（避免 `.adk/` 被 `.gitignore` 忽略时触发否定 pathspec 报错），随后将 `status` 转入 `REVIEWING`。
 2. 对 `diff_base..HEAD`（`locked_test_commit_sha or base_sha`）中的所有变更 `.py` 文件逐个运行 `audit_ast_diff`（破坏性公共签名、语法错误、危险节点、函数/方法级 DFG 污点可达性）与 `audit_symbol_alignment`；若变更含 `.py`/`.md`，同步运行 `validate_repo(..., check_code=True)` 校验 OKF Schema/ADR 对称性与 `CodeGraph` 锚点及相对 Markdown 链接一致性，拦截破坏文档引用的交付；内部异常严格 fail-closed 置 `ESCALATED`。
-3. 审查裁决优先级（Step 8 纯确定性，不再调用 AI Critic）：若测试桩注入了 `node_input` 中的 `approved` 结果则先过 `enforce_deterministic_verdict_guard`；否则若存在 `ast_findings` 直接由 AST+DFG+Symbol 硬门禁一票否决；否则确定性签发 `approved=True`（AI Critic 已专职前移至 Step 3 `flow_pre_critic`）。
+3. 审查裁决优先级：测试桩注入的 `approved` 或只读 Diff Critic（`ADK_ENABLE_CRITIC` 默认开启，`0` 关闭）都要经过 `enforce_deterministic_verdict_guard`。AST / DFG / Symbol 的 `blocking_issues` 可以一票否决；Critic 不能把 `approved` 从 false 改成 true。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
-5. **发布前安全不变量**：在检查 `if not verdict.approved` 通过前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。
-6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则从 `attempt_logs` 提取已解决的真实失败日志蒸馏写入 `.adk/knowledge/rules/learned_{run_id[:8]}.md`（指纹由 `extract_failure_fingerprint` 按「pytest 短摘要行 → E 细节行 → 终止异常行 → 尾部 500 字符」的优先级提取，不受 stderr 末尾 warnings summary 的影响）；记录分支尖端 `head_sha`，当 Forge 启用时推送分支并创建/更新 PR/MR 与评审评论（若推送已成功但创建 PR/MR 抛错，保留 `head_sha` 并置为 `ESCALATED` 提示人工补建），最后 CAS 转入 `MR_READY`（供 `flow_close_issue` 做祖先合入校验）。
+5. **发布前安全不变量**：在 `verdict.approved` 为真之前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。
+6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则从 `attempt_logs` 提取已解决的真实失败日志蒸馏写入 `.adk/knowledge/proposals/learned_{run_id[:8]}.md`（`status: proposed`，不注入工兵；指纹由 `extract_failure_fingerprint` 按「pytest 短摘要行 → E 细节行 → 终止异常行 → 尾部 500 字符」的优先级提取，不受 stderr 末尾 warnings summary 的影响）。记录 `head_sha` 后 CAS 到 `FORGE_PENDING`。Forge 未启用则直接 `MR_READY`；启用则幂等 push 并创建/更新 PR/MR。push 或建单失败保持 `FORGE_PENDING`（保留 `head_sha`），由 `flow_resume` 重试，不重跑工兵。成功后 CAS 转入 `MR_READY`。
 
 ---
 
