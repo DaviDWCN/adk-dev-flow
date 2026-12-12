@@ -6,7 +6,7 @@ status: "draft"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"
-  at: "2026-12-12T10:50:00Z"
+  at: "2026-12-12T11:12:00Z"
 sources:
   - resource: "https://github.com/DaviDWCN/adk-dev-flow/blob/main/docs/okf/acceptance-harness/index.md"
     title: "先前的厚方案，仅作背景，不是本理论"
@@ -21,7 +21,7 @@ sources:
 
 每条测试声明自己覆盖哪些行为 `id`。设计里的每条行为至少被一条测试覆盖。没有测试覆盖的行为，保留在设计里，但不算被证明。
 
-测试在 Agent 开始改实现之前写完并冻结。写测试的不是正在被这些测试裁判的那次实现。
+测试在这一轮的红之前写完。写测试的不是正在被这些测试裁判的那次实现。一条新测试在实现改动前必须失败，见 [TDD](tdd.md)。已经通过的旧测试不要求先失败。
 
 ## 不是模型
 

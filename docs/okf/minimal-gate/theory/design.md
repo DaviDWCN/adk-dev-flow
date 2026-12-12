@@ -6,7 +6,7 @@ status: "draft"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"
-  at: "2026-12-12T10:50:00Z"
+  at: "2026-12-12T11:12:00Z"
 sources:
   - resource: "https://github.com/DaviDWCN/adk-dev-flow/blob/main/docs/okf/acceptance-harness/index.md"
     title: "先前的厚方案，仅作背景，不是本理论"
@@ -37,4 +37,4 @@ sources:
 
 ## 冻结
 
-冻结时计算设计和验收测试的哈希。哈希写入这次实现的记录。此后设计文件或测试文件有任何一个字节变化，这次实现的结果无效，即使测试为绿。
+冻结按轮进行，不在整个设计写完时一次冻死所有测试。每一轮在看见红时冻结这一轮的设计和验收测试哈希。此后到这一轮的绿和重构结束，这些文件有任何一个字节变化，红记录作废，即使测试为绿。下一轮可以新增下一条行为的测试，那是新的冻结，不是修改上一轮已经冻结的断言。
