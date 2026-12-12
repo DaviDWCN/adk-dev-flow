@@ -1,3 +1,11 @@
+---
+type: OpsGuide
+title: adk-flow-workflow graph
+status: active
+date: '2026-12-12'
+stage: package
+---
+
 # Workflow
 
 Google ADK terms below are the ones this package uses: `Workflow`, `START`, node, conditional edge, `Event`, `Runner`, session.
@@ -36,7 +44,7 @@ prelock_preflight_node --passed--> prelock_critic_node
 prelock_preflight_node --failed--> prelock_failed_node
 ```
 
-A route is the string on the `Event` returned by the node (`_route` in `nodes.py`). Google ADK follows the matching key in the edge dict. There is no fourth dev route and no third pre-lock route.
+A route is the string on the `Event` returned by the node (`_route` in `packages/adk-flow-workflow/src/adk_flow_workflow/nodes.py`). Google ADK follows the matching key in the edge dict. There is no fourth dev route and no third pre-lock route.
 
 ## Nodes
 
@@ -46,7 +54,7 @@ Node input for the first node is the session message. Later nodes receive the di
 
 `execute_worker_node` calls `rt().get_worker_provider().run_worker`. A human hint on attempt 0 forces `REPAIRING`. Later attempts enter `REPAIRING` from `VERIFYING`, `REPAIRING`, `RUNNING`, or `ESCALATED`.
 
-`verify_python_node` moves the run to `VERIFYING`, audits the worktree through `scope.pipeline`, runs lint and pytest (a missing binary is skipped; a missing pytest becomes `python -m pytest` unless `ADK_TEST_CMD` is `skip`, `none`, or `off`), and routes:
+`verify_python_node` moves the run to `VERIFYING`, audits the worktree through `RunScope.pipeline`, runs lint and pytest (a missing binary is skipped; a missing pytest becomes `python -m pytest` unless `ADK_TEST_CMD` is `skip`, `none`, or `off`), and routes:
 
 * `passed` when audit, tests, and the deterministic verdict guard agree
 * `retry` when another repair attempt is allowed
@@ -85,7 +93,7 @@ Bind a module before calling a builder or a runner. The dev builder reads `pipel
 
 | Attribute | Used for |
 |---|---|
-| `pipeline` | `DevPipeline` class constructed for `scope.pipeline` |
+| `pipeline` | `DevPipeline` class constructed for `RunScope.pipeline` |
 | `run_subprocess_safe` | git, pytest, lint |
 | `run_subprocess_sync` | synchronous preflight pytest |
 | `no_window_kwargs` | Windows `subprocess` flags |
