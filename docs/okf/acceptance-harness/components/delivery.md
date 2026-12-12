@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "远端投递"
 description: "接受之后的副作用。失败不重跑提议者。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

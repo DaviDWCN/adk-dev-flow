@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "提议者"
 description: "可替换的写补丁插槽。两种配置，同一种对外接口。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

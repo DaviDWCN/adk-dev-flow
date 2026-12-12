@@ -1,8 +1,9 @@
 ---
-type: "Plan"
+type: Note
 title: "分期"
 description: "先证明回执能重放，再接模型。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

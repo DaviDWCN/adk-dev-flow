@@ -1,8 +1,9 @@
 ---
-type: "Architecture"
+type: Note
 title: "架构"
 description: "控制面与沙箱的边界，以及一次运行里谁有写权限。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

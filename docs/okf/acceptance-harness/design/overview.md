@@ -1,8 +1,9 @@
 ---
-type: "Design"
+type: Note
 title: "总览"
 description: "产品定义、成功标准，以及两层边界。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

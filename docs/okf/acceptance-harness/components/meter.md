@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "计量器"
 description: "每轮之后更新花费、时间和上下文体积，并触发停止。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

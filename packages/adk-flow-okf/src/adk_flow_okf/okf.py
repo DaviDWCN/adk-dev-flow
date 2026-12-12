@@ -222,6 +222,12 @@ class NoteMeta(OkfBase):
     date: str = Field(min_length=1)
     related_issues: list[int] = Field(default_factory=list)
     feeds_adr: list[int] = Field(default_factory=list)
+    description: str | None = None
+    stale_after: str | None = None
+    generated: dict[str, Any] | None = None
+    sources: list[Any] | None = None
+    license: str | None = None
+    okf_version: str | None = None
 
 
 class OpsGuideMeta(OkfBase):

@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "学习回路"
 description: "离线修改外壳。不能修改契约和判定器。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

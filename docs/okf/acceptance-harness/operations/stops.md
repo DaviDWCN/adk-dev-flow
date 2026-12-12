@@ -1,8 +1,9 @@
 ---
-type: "Vocabulary"
+type: Note
 title: "停止条件"
 description: "回执里 stop_reason 的封闭集合。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

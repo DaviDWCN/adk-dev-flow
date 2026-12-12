@@ -1,8 +1,9 @@
 ---
-type: "Procedure"
+type: Note
 title: "一次运行"
 description: "从冻结到回执的顺序。没有隐式分支。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"
