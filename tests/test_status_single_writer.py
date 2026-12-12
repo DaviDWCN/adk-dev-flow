@@ -91,7 +91,7 @@ class TestStatusSingleWriter(unittest.TestCase):
         self.assertEqual(run["status"], "REPAIRING")
         self.assertEqual(run["last_error_log"], "stale snapshot")
 
-    def test_single_node_can_enter_from_an_unrelated_status(self) -> None:
+    def test_unrelated_status_cannot_skip_the_matrix(self) -> None:
         self.store.create_run("node")
         _transition_or_update(
             self.store,
@@ -101,8 +101,22 @@ class TestStatusSingleWriter(unittest.TestCase):
             mr_url="http://mr",
         )
         run = self.store.get_run("node")
-        self.assertEqual(run["status"], "MR_READY")
+        self.assertEqual(run["status"], "SPEC_DRAFTING")
         self.assertEqual(run["mr_url"], "http://mr")
+
+    def test_fallback_follows_a_legal_edge(self) -> None:
+        self.store.create_run("edge")
+        self.store.update_run("edge", status="VERIFYING")
+        _transition_or_update(
+            self.store,
+            "edge",
+            expected_statuses=("REVIEWING",),
+            new_status="REVIEWING",
+            last_error_log="entered review",
+        )
+        run = self.store.get_run("edge")
+        self.assertEqual(run["status"], "REVIEWING")
+        self.assertEqual(run["last_error_log"], "entered review")
 
 
 class TestFlowGitIdentity(unittest.IsolatedAsyncioTestCase):

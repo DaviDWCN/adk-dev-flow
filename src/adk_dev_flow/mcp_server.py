@@ -1329,6 +1329,7 @@ class FlowService:
             "branch": run["branch"],
             "worktree_path": run["worktree_path"],
             "base_sha": run.get("base_sha"),
+            "head_sha": run.get("head_sha"),
             "attempt": run["attempt"],
             "mr_iid": run["mr_iid"],
             "mr_url": run["mr_url"],

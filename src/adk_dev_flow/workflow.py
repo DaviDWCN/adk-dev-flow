@@ -29,7 +29,7 @@ from adk_dev_flow.guard import is_path_under, is_protected_path, normalize_relat
 from adk_dev_flow.models import AtomicTask, PreCriticReport, ReviewVerdict, SpecContract
 from adk_dev_flow.mutation import evaluate_test_against_mutants, parse_changed_lines_from_unified_diff
 from adk_dev_flow.providers import get_worker_provider
-from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore, StatusCommand
+from adk_dev_flow.state_store import CLOSED_STATUSES, StateStore, StatusCommand, is_valid_transition
 from adk_dev_flow.subproc import CommandResult, no_window_kwargs, run_subprocess_safe, run_subprocess_sync
 from adk_dev_flow.worktree_utils import (
     _is_ephemeral_runtime_artifact,
@@ -1540,11 +1540,12 @@ def _transition_or_update(
     new_status: str,
     **fields: Any,
 ) -> None:
-    """CAS from the expected statuses, or from the status just observed.
+    """CAS from the expected statuses, or along one legal edge from the status just observed.
 
-    A missed CAS means the row moved after the read. new_status from that
-    snapshot is not written. A status outside the expected set still moves
-    when it is still that status, so a single-node test can enter one node.
+    A missed CAS means the row moved after the read. The snapshot status is not
+    written. A status outside the expected set moves only when the matrix allows
+    that single edge. An illegal jump keeps the current status and still stores
+    the metadata fields.
     """
     current = store.get_run(run_id)
     cur_status = current.get("status") if current else None
@@ -1564,12 +1565,15 @@ def _transition_or_update(
     if cur_status is None or cur_status in CLOSED_STATUSES:
         _remember_without_status(store, run_id, fields)
         return
+    if not is_valid_transition(cur_status, new_status):
+        _remember_without_status(store, run_id, fields)
+        return
     ok = store.apply(
         StatusCommand(
             run_id=run_id,
             expected_statuses=(cur_status,),
             new_status=new_status,  # type: ignore[arg-type]
-            enforce_matrix=False,
+            enforce_matrix=True,
             fields=fields,
         )
     )
