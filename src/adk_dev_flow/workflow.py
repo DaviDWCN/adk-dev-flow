@@ -1463,6 +1463,9 @@ async def run_tdd_red_preflight(
         env_override=os.environ.get("ADK_TDD_RED_CMD") or os.environ.get("ADK_TEST_CMD"),
         placeholder_vars={"test_path": spec.acceptance_test_path},
     )
+    red_cmd = _resolve_pytest_fallback(
+        red_cmd, ["-q", spec.acceptance_test_path]
+    )
     if red_cmd is None:
         raise RuntimeError(
             f"TDD 红灯预检失败：未能解析 pytest 执行命令（未找到 venv 或全局 pytest）。\n"
@@ -2558,11 +2561,17 @@ def build_dev_workflow(
 
         # Fixed off-by-one: MAX_REPAIR_ATTEMPTS=3 allows initial(0) + repair rounds 1, 2, 3.
         max_retries = get_max_repair_attempts()
+        gate_labels: list[str] = []
+        for section in failure_sections:
+            head = section.split("]", 1)[0]
+            if head.startswith("["):
+                gate_labels.append(head[1:].split()[0])
+        gate_suffix = (" " + " ".join(dict.fromkeys(gate_labels))) if gate_labels else ""
         if next_attempt > max_retries or repeated_same_error:
             node_input["escalation_reason"] = (
-                "连续两轮出现相同的报错指纹，触发防死循环熔断"
+                f"连续两轮出现相同的报错指纹，触发防死循环熔断{gate_suffix}"
                 if repeated_same_error
-                else f"已达最大自动修复轮次上限 ({max_retries})"
+                else f"已达最大自动修复轮次上限 ({max_retries}){gate_suffix}"
             )
             _transition_or_update(
                 store,
@@ -2897,8 +2906,8 @@ def build_dev_workflow(
         tags: list[str] = []
         for line in err_log.splitlines():
             stripped = line.strip()
-            if stripped.startswith("[") and "]" in stripped[:120]:
-                tags.append(stripped[:200])
+            if stripped.startswith("["):
+                tags.append(stripped[:240])
         tag_head = "\n".join(dict.fromkeys(tags[:6]))
         tail = err_log[-1000:]
         preserved = f"{tag_head}\n{tail}" if tag_head and tag_head not in tail else tail

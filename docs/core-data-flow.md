@@ -146,7 +146,7 @@ flowchart TD
 3. 审查裁决优先级：测试桩注入的 `approved` 或只读 Diff Critic（`ADK_ENABLE_CRITIC` 默认开启，`0` 关闭）都要经过 `enforce_deterministic_verdict_guard`。AST / DFG / Symbol 的 `blocking_issues` 可以一票否决；Critic 不能把 `approved` 从 false 改成 true。
 4. 本地落盘并按 fail-closed 要求在存在 `HEAD` 提交的仓库中提交 `.adk/audit/review_{run_id}.md`（以及尽力保存 `.adk/specs/`）。
 5. **发布前安全不变量**：在 `verdict.approved` 为真之前，**绝不**执行 `save_distilled_knowledge`、**绝不**执行 `git push`、**绝不**创建 MR/PR，直接转入 `ESCALATED`。
-6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则把提案写入 `.adk/knowledge/proposals/learned_{run_id[:8]}.md`（`status: proposed`，不注入工兵；指纹由 `extract_failure_fingerprint` 按「pytest 短摘要行 → E 细节行 → 终止异常行 → 尾部 500 字符」提取）。记录 `head_sha` 后 CAS 到 `FORGE_PENDING`。Forge 未启用则直接 `MR_READY`；启用则幂等 push 并创建/更新 PR/MR。push 或建单失败保持 `FORGE_PENDING`（保留 `head_sha`），由 `flow_resume` 重试，不重跑工兵。成功后 CAS 转入 `MR_READY`。
+6. 仅当 `verdict.approved == True` 时：若 `attempt > 0` 则从 `attempt_logs` 提取已解决的真实失败日志蒸馏写入 `.adk/knowledge/proposals/learned_{run_id[:8]}.md`（`status: proposed`，不注入工兵；指纹由 `extract_failure_fingerprint` 按「pytest 短摘要行 → E 细节行 → 终止异常行 → 尾部 500 字符」的优先级提取，不受 stderr 末尾 warnings summary 的影响）。记录 `head_sha` 后 CAS 到 `FORGE_PENDING`。Forge 未启用则直接 `MR_READY`；启用则幂等 push 并创建/更新 PR/MR。push 或建单失败保持 `FORGE_PENDING`（保留 `head_sha`），由 `flow_resume` 重试，不重跑工兵。成功后 CAS 转入 `MR_READY`。
 
 ---
 
