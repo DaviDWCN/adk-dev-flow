@@ -1,8 +1,9 @@
 ---
-type: "Comparison"
+type: Note
 title: "文献对照"
 description: "上一版四层方案相对 2026 年文献的差距，以及本包如何改。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

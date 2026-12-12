@@ -1,8 +1,9 @@
 ---
-type: "Evaluation"
+type: Note
 title: "评测"
 description: "改外壳时必须过的检查。不看模型最后一句自我评价。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

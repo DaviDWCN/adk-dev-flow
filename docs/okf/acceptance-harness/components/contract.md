@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "契约"
 description: "开跑前冻结的唯一标尺。运行中不可变。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

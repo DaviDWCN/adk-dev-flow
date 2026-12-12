@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "回执"
 description: "运行结束时由控制面签发的唯一对外结论。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

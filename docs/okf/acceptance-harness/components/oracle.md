@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "判定器"
 description: "唯一的放行依据。提议者碰不到这个进程。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "双账本"
 description: "决定账是可重放的真相。对话账可以丢。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

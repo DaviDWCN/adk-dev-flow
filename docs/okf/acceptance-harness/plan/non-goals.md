@@ -1,8 +1,9 @@
 ---
-type: "Decision"
+type: Note
 title: "非目标"
 description: "明确不做的事。以后若要做，先改这份概念，而不是直接做。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

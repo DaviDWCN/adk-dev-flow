@@ -1,8 +1,9 @@
 ---
-type: "Procedure"
+type: Note
 title: "检查点"
 description: "中断后从决定账和树恢复，不从对话摘要恢复。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

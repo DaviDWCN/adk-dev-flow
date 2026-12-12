@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "策略门"
 description: "每一条工具调用在执行前由代码判定。模型的意图不作数。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

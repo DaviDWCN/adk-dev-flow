@@ -1,7 +1,10 @@
 ---
-okf_version: "0.3"
+type: Note
 title: "验收型 Agent Harness"
 description: "一份与具体仓库实现无关的设计。产品是验收机：冻结契约、可替换提议者、沙箱外的判定与回执。本包按 OKF v0.3 书写。"
+status: draft
+date: "2026-12-12"
+okf_version: "0.3"
 license: "CC-BY-4.0"
 generated:
   by: "agent:grok"

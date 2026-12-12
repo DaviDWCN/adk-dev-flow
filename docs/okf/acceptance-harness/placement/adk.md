@@ -1,8 +1,9 @@
 ---
-type: "Placement"
+type: Note
 title: "ADK 放置"
 description: "Google ADK 只充当提议者运行时。它不是验收机。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

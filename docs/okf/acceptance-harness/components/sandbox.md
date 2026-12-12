@@ -1,8 +1,9 @@
 ---
-type: "Component"
+type: Note
 title: "沙箱"
 description: "提议者能摸到的全部世界。控制面不在其中。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"

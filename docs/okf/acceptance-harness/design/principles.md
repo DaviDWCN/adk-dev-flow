@@ -1,8 +1,9 @@
 ---
-type: "PrincipleSet"
+type: Note
 title: "设计原则"
 description: "文献约束写成可检验的原则。违反任何一条，方案就不算落地。"
 status: "draft"
+date: "2026-12-12"
 stale_after: "2027-03-12T00:00:00Z"
 generated:
   by: "agent:grok"
