@@ -2893,13 +2893,21 @@ def build_dev_workflow(
 
     async def escalate_node(node_input: dict[str, Any]) -> dict[str, Any]:
         reason = node_input.get("escalation_reason", "验证失败")
-        err_log = str(node_input.get("last_error_log", ""))[-1000:]
+        err_log = str(node_input.get("last_error_log", ""))
+        tags: list[str] = []
+        for line in err_log.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and "]" in stripped[:120]:
+                tags.append(stripped[:200])
+        tag_head = "\n".join(dict.fromkeys(tags[:6]))
+        tail = err_log[-1000:]
+        preserved = f"{tag_head}\n{tail}" if tag_head and tag_head not in tail else tail
         _transition_or_update(
             store,
             run_id,
-            expected_statuses=("VERIFYING", "REVIEWING", "RUNNING", "REPAIRING", "SPEC_LOCKED", "ESCALATED"),
+            expected_statuses=("VERIFYING", "REVIEWING", "RUNNING", "REPAIRING", "SPEC_LOCKED", "FORGE_PENDING", "ESCALATED"),
             new_status="ESCALATED",
-            last_error_log=f"[Alert] 🚨 流水线熔断: {reason}\n{err_log}",
+            last_error_log=f"[Alert] 🚨 流水线熔断: {reason}\n{preserved}",
         )
         return {
             "run_id": run_id,
@@ -2931,7 +2939,7 @@ async def execute_workflow_run(
     gl: BaseGitForge,
     run_id: str,
     human_hint: str | None = None,
-) -> None:
+) -> dict[str, Any]:
     run = store.get_run(run_id)
     if not run or not run.get("spec_json"):
         raise ValueError(f"run_id={run_id} 未找到或尚未锁定 Spec")
@@ -2969,6 +2977,13 @@ async def execute_workflow_run(
                 "run.crash", level=logging.ERROR, exc_info=exc, repr=repr(exc)[:500]
             )
             _escalate_run(store, run_id, last_error_log=f"Workflow 异常: {exc!r}")
+    final = store.get_run(run_id) or {}
+    return {
+        "run_id": run_id,
+        "status": final.get("status"),
+        "mr_url": final.get("mr_url"),
+        "head_sha": final.get("head_sha"),
+    }
 
 
 def build_prelock_workflow(

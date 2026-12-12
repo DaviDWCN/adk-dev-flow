@@ -169,15 +169,16 @@ class TestP1DistillationGovernance(unittest.IsolatedAsyncioTestCase):
             fix_diff_stat=" src/a.py | 3 ++-",
         )
         self.assertIsNotNone(f1)
-        self.assertEqual(f1, f2, "Duplicate error_sig should update existing learned rule in place")
-        rules_files = list((self.wt / ".adk" / "knowledge" / "rules").glob("learned_*.md"))
-        self.assertEqual(len(rules_files), 1)
-        text = rules_files[0].read_text(encoding="utf-8")
+        self.assertEqual(f1, f2, "Duplicate error_sig should update existing proposal in place")
+        proposal_files = list((self.wt / ".adk" / "knowledge" / "proposals").glob("learned_*.md"))
+        self.assertEqual(len(proposal_files), 1)
+        text = proposal_files[0].read_text(encoding="utf-8")
         self.assertIn("hit_count: 2", text)
+        self.assertIn("status: proposed", text)
         self.assertIn("Fix Diff Summary", text)
 
         loaded = _load_okf_rules(self.wt, self.wt, allowed_paths=["src/a.py"])
-        self.assertIn("Fix zero div", loaded)
+        self.assertNotIn("Fix zero div", loaded)
 
 
 class TestP1ConflictDetectionAndReplayHarness(unittest.IsolatedAsyncioTestCase):

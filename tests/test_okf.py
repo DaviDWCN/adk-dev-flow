@@ -823,23 +823,29 @@ class TestOKFIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(rule_md)
         self.assertIn("type: EngineeringRule", rule_md)
+        self.assertIn("status: proposed", rule_md)
         self.assertIn("Learned Rule: feat: add distributed lock", rule_md)
         self.assertIn("ConnectionTimeoutError", rule_md)
         self.assertIn("src/lock", rule_md)
 
-        # 3. Verify it is routable by _load_okf_rules
+        # 3. Proposed rules are not injected. Promoting status to active makes them routable.
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp)
             rules_dir = repo_root / ".adk" / "knowledge" / "rules"
             rules_dir.mkdir(parents=True, exist_ok=True)
             (rules_dir / "learned_run1234.md").write_text(rule_md, encoding="utf-8")
 
-            # Match on allowed_paths
+            blocked = _load_okf_rules(repo_root, repo_root, allowed_paths=["src/lock/client.py"])
+            self.assertNotIn("Learned Rule", blocked)
+
+            (rules_dir / "learned_run1234.md").write_text(
+                rule_md.replace("status: proposed", "status: active", 1),
+                encoding="utf-8",
+            )
             matched = _load_okf_rules(repo_root, repo_root, allowed_paths=["src/lock/client.py"])
             self.assertIn("Learned Rule", matched)
             self.assertIn("ConnectionTimeoutError", matched)
 
-            # Do not match on unrelated paths
             unrelated = _load_okf_rules(repo_root, repo_root, allowed_paths=["src/frontend/app.js"])
             self.assertNotIn("Learned Rule", unrelated)
 

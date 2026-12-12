@@ -218,6 +218,8 @@ async def evaluate_replay_tasks(
         outcome: dict[str, Any] = {}
         try:
             outcome = await execute_workflow_run(root, store, forge, run_id)
+            if not isinstance(outcome, dict):
+                outcome = {}
         except Exception as exc:
             outcome = {"status": "ESCALATED", "error": repr(exc)}
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
