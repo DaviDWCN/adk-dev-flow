@@ -139,7 +139,7 @@ class TestTask3StateAndCriticFlow(unittest.IsolatedAsyncioTestCase):
         spec = SpecContract(
             issue_iid=12,
             title="Deterministic Step 8 Check",
-            summary="Step 8 must be deterministic AST gate without invoking AI Critic",
+            summary="Step 8 Critic may block, but cannot outrank the AST gate",
             allowed_paths=["src/pkg/calc.py"],
             acceptance_test_path="tests/test_calc.py",
             acceptance_test_code="def test_ok(): assert True\n",
@@ -175,8 +175,8 @@ class TestTask3StateAndCriticFlow(unittest.IsolatedAsyncioTestCase):
             return {
                 "approved": False,
                 "confidence": 0.92,
-                "summary": "Should not run in Step 8.",
-                "blocking_issues": ["Should not block"],
+                "summary": "Diff critic rejected the change.",
+                "blocking_issues": ["missing edge case"],
             }
 
         with (
@@ -186,11 +186,12 @@ class TestTask3StateAndCriticFlow(unittest.IsolatedAsyncioTestCase):
         ):
             res = await publish_node({"worktree": str(self.repo), "spec": spec.model_dump(), "attempt": 0})
 
-        m_critic.assert_not_awaited()
-        self.assertEqual(res.get("status"), "MR_READY")
+        m_critic.assert_awaited()
+        self.assertEqual(res.get("status"), "ESCALATED")
+        self.assertFalse(res.get("review", {}).get("approved", True))
         self.assertIn(("REVIEWING", True), seen_statuses)
-        self.assertIn(("MR_READY", True), seen_statuses)
-        self.assertEqual(self.store.get_run(run_id)["status"], "MR_READY")
+        self.assertNotIn(("MR_READY", True), seen_statuses)
+        self.assertEqual(self.store.get_run(run_id)["status"], "ESCALATED")
 
     async def test_explicit_missing_base_branch_fails_without_head_fallback(self) -> None:
         run_id = "run-bad-base"

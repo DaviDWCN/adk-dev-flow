@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import traceback
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence
@@ -37,6 +38,7 @@ RunStatus = Literal[
     "VERIFYING",
     "REPAIRING",
     "REVIEWING",
+    "FORGE_PENDING",
     "MR_READY",
     "ESCALATED",
     "ABORTED",
@@ -60,6 +62,7 @@ LIFECYCLE_STEP: dict[RunStatus, int] = {
     "RUNNING": 5,
     "VERIFYING": 6,
     "REVIEWING": 6,
+    "FORGE_PENDING": 8,
     "REPAIRING": 7,
     "MR_READY": 8,
     "ESCALATED": 7,
@@ -86,9 +89,11 @@ VALID_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     # dropped (ABORTED), or be re-registered (self-transition).
     "ADOPTED": frozenset({"MR_READY", "ABORTED"}),
     "RUNNING": frozenset({"VERIFYING", "REPAIRING", "ABORTED", "ESCALATED"}),
-    "VERIFYING": frozenset({"MR_READY", "REVIEWING", "REPAIRING", "ESCALATED", "ABORTED"}),
+    "VERIFYING": frozenset({"MR_READY", "REVIEWING", "FORGE_PENDING", "REPAIRING", "ESCALATED", "ABORTED"}),
     "REPAIRING": frozenset({"VERIFYING", "ESCALATED", "ABORTED"}),
-    "REVIEWING": frozenset({"MR_READY", "ESCALATED", "REPAIRING", "ABORTED"}),
+    "REVIEWING": frozenset({"FORGE_PENDING", "MR_READY", "ESCALATED", "REPAIRING", "ABORTED"}),
+    # Local audit is committed. Only the forge outbox may advance this, or an operator may abort it.
+    "FORGE_PENDING": frozenset({"MR_READY", "ESCALATED", "ABORTED"}),
     "MR_READY": frozenset({"ABORTED"}),
     "ESCALATED": frozenset({"RUNNING", "SPEC_LOCKED", "REPAIRING", "VERIFYING", "ABORTED"}),
     "ABORTED": frozenset(),
@@ -118,6 +123,7 @@ ACTIVE_STATUSES: tuple[str, ...] = (
     "VERIFYING",
     "REPAIRING",
     "REVIEWING",
+    "FORGE_PENDING",
 )
 
 IN_FLIGHT_STATUSES: tuple[str, ...] = (
@@ -163,6 +169,20 @@ ALLOWED_RUN_COLUMNS: frozenset[str] = frozenset(
         "updated_at",
     }
 )
+
+
+@dataclass
+class StatusCommand:
+    """One CAS status write. Steps return this; only ``StateStore.apply`` persists it."""
+
+    run_id: str
+    expected_statuses: tuple[str, ...]
+    new_status: RunStatus
+    enforce_matrix: bool = True
+    fields: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.expected_statuses = tuple(self.expected_statuses)
 
 
 class StateStore:
@@ -392,6 +412,25 @@ class StateStore:
         if updated:
             self._sync_active_marker()
         return updated
+
+    def apply(self, command: StatusCommand) -> bool:
+        """Single status-write entry for pipeline steps.
+
+        Metadata-only writes stay on ``update_run``. Every status change from
+        the workflow, the orchestrator, and MCP goes through this method so
+        the CAS and the transition matrix have one call site.
+        """
+        return self.transition_run(
+            command.run_id,
+            expected_statuses=command.expected_statuses,
+            new_status=command.new_status,
+            enforce_matrix=command.enforce_matrix,
+            **command.fields,
+        )
+
+    def project_active_marker(self) -> None:
+        """Rebuild ``.adk/active_run.json`` from ``runs``. The file is a read model."""
+        self._sync_active_marker()
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:

@@ -1270,14 +1270,19 @@ class FlowService:
         return self._attach_drift_warning(res_dispatch)
 
     async def flow_resume(self, run_id: str, instruction: str) -> dict[str, Any]:
-        hint = instruction.strip()
-        if not hint:
-            return {"error": "请提供非空的补充指令 (instruction) 后再恢复执行。"}
-
         root, store, gl = self._resolve_context(run_id=run_id)
         run = store.get_run(run_id)
         if not run:
             return {"error": f"未知 run_id: {run_id}"}
+        if run.get("status") == "FORGE_PENDING":
+            from adk_dev_flow.workflow import retry_forge_delivery
+
+            result = await retry_forge_delivery(root, store, gl, run_id)
+            return self._attach_drift_warning(result)
+
+        hint = instruction.strip()
+        if not hint:
+            return {"error": "请提供非空的补充指令 (instruction) 后再恢复执行。"}
         if not run.get("spec_json"):
             return {"error": f"run_id={run_id} 尚未锁定 Spec，无法恢复执行。"}
 
@@ -1292,7 +1297,7 @@ class FlowService:
         )
         if not ok:
             return {
-                "error": f"当前状态不可恢复（仅 ESCALATED 可调用 flow_resume，实际为 {run['status']}）"
+                "error": f"当前状态不可恢复（ESCALATED 可重跑工兵，FORGE_PENDING 只重试推送，实际为 {run['status']}）"
             }
 
         task = asyncio.create_task(
@@ -1344,6 +1349,11 @@ class FlowService:
                 "流水线已熔断 (ESCALATED)。可通过 flow_resume 注入补充指令恢复，"
                 "或调用 flow_unlock / flow_abort 退出并解除主工作区锁定。"
             )
+        elif run["status"] == "FORGE_PENDING":
+            res["guidance"] = (
+                "本地审计已提交，远端 PR/MR 尚未完成 (FORGE_PENDING)。"
+                "调用 flow_resume 会按 run_id+head_sha 幂等重试推送，不会重跑工兵。"
+            )
         return self._attach_drift_warning(res)
 
     def flow_unlock(self, run_id: str | None = None, force: bool = False) -> dict[str, Any]:
@@ -1368,12 +1378,11 @@ class FlowService:
                     last_error_log="\n[系统解锁] 用户调用 flow_unlock 解除工作区只读锁定。",
                 )
 
-        if force or not run_id or not store.get_active_runs():
-            store.clear_active_run()
+        store.project_active_marker()
         return {
             "unlocked": True,
             "cleared_marker_for": target_id,
-            "message": "已成功清除主工作区锁定标记 (.adk/active_run.json)，工作区已恢复可写状态。",
+            "message": "已按 workflow.db 重建工作区锁定投影 (.adk/active_run.json)。",
         }
 
     def flow_list(self, limit: int = 10) -> dict[str, Any]:

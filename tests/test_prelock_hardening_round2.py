@@ -231,7 +231,7 @@ class TestPreLockAndDeliveryHardeningRound2(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(captured_deps[0][0], str(self.repo.resolve()))
 
     async def test_publish_mr_preserves_head_sha_on_mr_create_failure_and_uses_step8_wording(self) -> None:
-        """When git push succeeds but create_or_update_mr fails, head_sha must be recorded and Step 8 wording updated."""
+        """When git push succeeds but create_or_update_mr fails, head_sha is kept and the run stays retryable."""
         run_id = "push-mr-fail-01"
         self.store.create_run(run_id, issue_iid=21)
         spec = SpecContract(
@@ -260,9 +260,9 @@ class TestPreLockAndDeliveryHardeningRound2(unittest.IsolatedAsyncioTestCase):
         self.store.update_run(run_id, status="VERIFYING")
 
         res = await publish_node(prep_out)
-        self.assertEqual(res["status"], "ESCALATED")
+        self.assertEqual(res["status"], "FORGE_PENDING")
         run_row = self.store.get_run(run_id)
-        self.assertEqual(run_row["status"], "ESCALATED")
+        self.assertEqual(run_row["status"], "FORGE_PENDING")
         self.assertTrue(run_row.get("head_sha"), "head_sha must be recorded after git push even when MR API fails")
         self.assertIn("已推送", run_row["last_error_log"])
 

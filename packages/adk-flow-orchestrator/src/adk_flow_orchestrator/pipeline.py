@@ -100,12 +100,16 @@ class DevPipeline:
             expected_statuses
             or ("SPEC_DRAFTING", "SPEC_DESIGNED", "TEST_GENERATED", "PRE_CRITIC_REVIEWED")
         )
-        return self.store.transition_run(
-            run_id,
-            expected_statuses=allowed,
-            new_status="SPEC_LOCKED",
-            enforce_matrix=enforce_matrix,
-            spec_json=spec.model_dump_json(),
+        from adk_flow_core.state_store import StatusCommand
+
+        return self.store.apply(
+            StatusCommand(
+                run_id=run_id,
+                expected_statuses=tuple(allowed),
+                new_status="SPEC_LOCKED",
+                enforce_matrix=enforce_matrix,
+                fields={"spec_json": spec.model_dump_json()},
+            )
         )
 
     async def audit_worktree(

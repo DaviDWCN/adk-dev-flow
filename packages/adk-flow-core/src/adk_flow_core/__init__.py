@@ -16,6 +16,7 @@ from .protocols import (
 from .state_store import (
     RunStatus,
     StateStore,
+    StatusCommand,
     is_valid_transition,
     LIFECYCLE_STEP,
     PRE_LOCK_STATUSES,
@@ -38,6 +39,7 @@ __all__ = [
     "StateStoreProtocol",
     "SpecContractProtocol",
     "RunStatus",
+    "StatusCommand",
     "StateStore",
     "is_valid_transition",
     "LIFECYCLE_STEP",
